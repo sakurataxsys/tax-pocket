@@ -19,7 +19,7 @@ import {
 } from "./data.js";
 import { APP_VERSION, KOUSHIN_ICHIRAN } from "./version.js";
 import { calc_taishokukin } from "./calc/taishokukin.js";
-import { build_fuyo_shinzoku, calc_furusato } from "./calc/furusato.js";
+import { build_fuyo_shinzoku, calc_furusato, needs_16miman_kakunin } from "./calc/furusato.js";
 import { calc_sozokuzei, zoyo_kasan_kikan, SOZOKUNIN_MAX } from "./calc/sozokuzei.js";
 import { kitei_nen, pick_version } from "./calc/version_pick.js";
 import { calc_genka_shokyaku } from "./calc/genka_shokyaku.js";
@@ -1866,8 +1866,9 @@ async function render_furusato() {
   );
   // ★計算方式の切り替え。既定は正式方式（法令どおり）。
   //   両方式の限度額が食い違うのは、所得税と住民税で控除額が違う3つ
-  //   （生命保険料控除・地震保険料控除・ふるさと納税以外の寄附金控除）を入れたときと、
-  //   附則5条の5に落ちるときだけ。それ以外の入力では同じ額になる（判断ログ D-29）。
+  //   （生命保険料控除・地震保険料控除・ふるさと納税以外の寄附金控除）を入れたとき、
+  //   配偶者特別控除・特定親族特別控除・ひとり親控除（父）があるとき、
+  //   附則5条の5に落ちるとき（判断ログ D-29・D-50）。
   const in_houshiki = select_input(
     [
       { value: "seishiki", label: "正式方式（法令どおり）" },
@@ -2044,7 +2045,7 @@ async function render_furusato() {
     field("社会保険料等の支払額（円）", in_shakai_hoken),
     field("配偶者", in_haigusha_umu),
     haigusha_wrap,
-    field("扶養親族の人数　16歳未満（人）", in_16miman, "扶養控除はありませんが、給与収入850万円超のときの所得金額調整控除に影響します"),
+    field("扶養親族の人数　16歳未満（人）", in_16miman, "自分の扶養にしている人数。配偶者の扶養にしている子は数えません。住民税がかかるかどうかの判定に使うので、いる場合は必ず入れてください"),
     field("扶養親族の人数　一般（16〜18歳、人）", in_ippan_16_18),
     field("扶養親族の人数　特定（19〜22歳、人）", in_tokutei),
     field("扶養親族の人数　一般（23〜69歳、人）", in_ippan_23_69),
@@ -2142,6 +2143,16 @@ async function render_furusato() {
       const r = calc_furusato(input, tables);
       if (!r.ok) return message_box(r.riyu);
       const blocks = render_furusato_result(r, in_houshiki.value, tables);
+      if (needs_16miman_kakunin(input, tables, r)) {
+        blocks.unshift(
+          warn_line("16歳未満の扶養親族が0人になっています。いる場合は人数を入れてください。住民税がかからず、限度額がなくなることがあります。"),
+        );
+      }
+      if (input.butsuteki.shakai_hoken_ryo <= 0 && !r.kojo_nashi) {
+        blocks.unshift(
+          warn_line("社会保険料等が0円です。入れないと限度額が大きく出て、寄附しすぎになります。"),
+        );
+      }
       if (shogai_warn) {
         blocks.unshift(
           warn_line("障害者の人数が、対象になる扶養親族・配偶者の人数を超えています。超えた分は計算に入れていません。"),
@@ -2215,6 +2226,38 @@ function format_en_marume(n) {
   return `${format_number(Math.round(n))}円`;
 }
 
+/** 所得割額の行に付ける補足（非課税・頭打ちを反映する前の額であることを示す） */
+const SHOTOKUWARI_NOTE = {
+  hikazei_honnin: "非課税なので、実際にはかかりません",
+  hikazei_gendo: "非課税なので、実際にはかかりません",
+  atamauchi: "実際には、合計所得金額（住民税）から非課税限度額を引いた額が上限です",
+};
+
+/** 限度額を出さないときの説明。nashi_riyu は calc_furusato が返す */
+function furusato_nashi_bun(nashi_riyu, r) {
+  const hikazei = r.engine.juminzei.hikazei;
+  const jiko = "所得税が少し軽くなることはありますが、残りは自己負担です。";
+  if (nashi_riyu === "hikazei_honnin") {
+    return (
+      `限度額はありません。障害者・寡婦・ひとり親で合計所得金額が${format_en(hikazei.honnin_joge)}以下のため、` +
+      `住民税がかからず、寄附しても住民税からは引かれません。${jiko}`
+    );
+  }
+  if (nashi_riyu === "hikazei_gendo") {
+    return (
+      `限度額はありません。合計所得金額が非課税の限度額（${format_en(hikazei.gendo_gaku)}）以下のため、` +
+      `住民税の所得割がかからず、寄附しても住民税からは引かれません。${jiko}`
+    );
+  }
+  if (nashi_riyu === "atamauchi") {
+    return (
+      `自己負担2,000円で収まる寄附額はありません。住民税の所得割が${format_en(r.atamauchi_gaku)}で頭打ちになる所得のため、` +
+      `寄附しても住民税は減らないか、一部しか減りません。${jiko}`
+    );
+  }
+  return "控除される寄附額はありません。";
+}
+
 /**
  * ふるさと納税の結果・計算過程・根拠を組み立てる。
  * houshiki は "seishiki"（正式方式＝法令どおり）か "kani"（簡易方式＝民間の近似）。
@@ -2245,11 +2288,23 @@ function render_furusato_result(r, houshiki, tables) {
   }
 
   if (s.uchiwake && !s.uchiwake.jiko_futan_ni_osamaru) {
-    blocks.push(warn_line("自己負担は2,000円ちょうどにはなりません（下の内訳を見てください）。"));
+    blocks.push(
+      warn_line(
+        `限度額まで寄附すると、自己負担は2,000円ではなく約${format_en_marume(s.uchiwake.jiko_futan_jissai)}になります（下の内訳を見てください）。`,
+      ),
+    );
   }
 
-  if (r.kojo_nashi) {
-    blocks.push(message_box("控除される寄附額はありません。"));
+  if (r.miseinen_chui) {
+    blocks.push(
+      warn_line(
+        "本人が未成年者のときは住民税が非課税なので、この限度額は使えません（生活扶助を受けている場合も同じです）。",
+      ),
+    );
+  }
+
+  if (s.nashi_riyu !== null) {
+    blocks.push(message_box(furusato_nashi_bun(s.nashi_riyu, r)));
   } else {
     blocks.push(
       result_card(`ふるさと納税の限度額（${houshiki_mei}）`, format_en(s.gendo_gaku)),
@@ -2297,25 +2352,37 @@ function render_furusato_result(r, houshiki, tables) {
       note: s.wariai_konkyo ?? "該当する号がありません",
     },
     {
+      label: "所得割の非課税限度額",
+      value: format_en(engine.juminzei.hikazei.gendo_gaku),
+      note: `配偶者と扶養親族 ${engine.juminzei.hikazei.ninzu}人（16歳未満を含む）。合計所得金額（住民税）がこの額以下なら所得割はかかりません`,
+    },
+    {
       label: "住民税の所得割額（調整控除後）",
-      value: format_en(engine.juminzei.shotokuwari.gokei),
-    },
-    {
-      label: "上限A（特例控除20％からの逆算）",
-      value: format_en_marume(s.joge.A),
-      note: s.kimete === "A" ? "これが決め手です" : null,
-    },
-    {
-      label: "上限B（寄附金額の30％）",
-      value: format_en_marume(s.joge.B),
-      note: s.kimete === "B" ? "これが決め手です" : null,
-    },
-    {
-      label: "上限C（所得税の寄附金控除40％）",
-      value: format_en_marume(s.joge.C),
-      note: s.kimete === "C" ? "これが決め手です" : null,
+      value: format_en_marume(engine.juminzei.shotokuwari.gokei),
+      note: SHOTOKUWARI_NOTE[s.nashi_riyu] ?? null,
     },
   ];
+
+  // 限度額を出さないときは、上限の逆算を並べない（0円の行が並んで紛らわしい）
+  if (s.nashi_riyu === null || s.nashi_riyu === "shougaku") {
+    steps.push(
+      {
+        label: "上限A（特例控除20％からの逆算）",
+        value: format_en_marume(s.joge.A),
+        note: s.kimete === "A" ? "これが決め手です" : null,
+      },
+      {
+        label: "上限B（寄附金額の30％）",
+        value: format_en_marume(s.joge.B),
+        note: s.kimete === "B" ? "これが決め手です" : null,
+      },
+      {
+        label: "上限C（所得税の寄附金控除40％）",
+        value: format_en_marume(s.joge.C),
+        note: s.kimete === "C" ? "これが決め手です" : null,
+      },
+    );
+  }
 
   if (s.uchiwake) {
     steps.push(
@@ -2327,7 +2394,7 @@ function render_furusato_result(r, houshiki, tables) {
         value: format_en_marume(s.uchiwake.gokei),
         note: s.uchiwake.jiko_futan_ni_osamaru
           ? "「限度額 − 自己負担額」と一致します"
-          : "「限度額 − 自己負担額」と一致しません。差が自己負担に上乗せされます",
+          : `「限度額 − 自己負担額」と一致しません。実際の自己負担は約${format_en_marume(s.uchiwake.jiko_futan_jissai)}です`,
       },
       { label: "限度額 − 自己負担額", value: format_en(s.uchiwake.taisho) },
     );
@@ -2339,8 +2406,8 @@ function render_furusato_result(r, houshiki, tables) {
     note_block("計算方式について", [
       "正式方式は法令どおりの計算です（地方税法37条の2第11項）。住民税の課税総所得金額から人的控除差調整額を差し引いた金額で割合表を引きます。",
       "簡易方式は民間のシミュレーターでよく使われる近似で、法令の方式ではありません。所得税の課税総所得金額でそのまま割合表を引きます。",
-      "2つの方式で限度額が食い違うのは、所得税と住民税で控除額が違う3つ（生命保険料控除・地震保険料控除・ふるさと納税以外の寄附金控除）を入力したときです。それ以外の入力では同じ額になります。",
-      "食い違うときは、正式方式のほうが必ず同じか大きく出ます。ただしその場合、正式方式の限度額まで寄附すると自己負担が2,000円を超えます。",
+      "2つの方式で限度額が食い違うのは、所得税と住民税で控除額が違う3つ（生命保険料控除・地震保険料控除・ふるさと納税以外の寄附金控除）を入力したときと、配偶者特別控除・特定親族特別控除・ひとり親控除（父）があるときです。",
+      "食い違うときは、多くの場合、正式方式のほうが大きく出て、その限度額まで寄附すると自己負担が2,000円を超えます。所得がおよそ2,400万円を超える人では逆になることがあります。",
       "上の「計算方式」で切り替えられます。",
     ]),
   );
@@ -2356,12 +2423,13 @@ function render_furusato_result(r, houshiki, tables) {
 
   blocks.push(
     note_block("このツールでは扱わないもの（要相談）", [
-      "住民税の非課税限度額",
+      "本人が未成年者・生活扶助を受けている場合の住民税の非課税（入力欄がありません）",
+      "国外に住む30〜69歳の扶養親族（非課税の人数に入らないことがあります）",
       "先物取引に係る雑所得等（地方税法附則35条の4）",
       "税額控除（住宅ローン控除・配当控除・外国税額控除等）",
       "ワンストップ特例そのものの計算（申請手続の要否のみ上に記載）",
       "分離課税の所得の取得費・特別控除・損益通算・繰越控除・軽減税率",
-      "所得控除が総所得金額を超える場合",
+      "分離課税の所得や退職所得があり、所得控除が総所得金額を超える場合",
       "指定都市かどうか（限度額は変わりません）",
     ]),
   );

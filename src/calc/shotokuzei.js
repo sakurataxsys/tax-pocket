@@ -22,6 +22,7 @@
 //   租税特別措置法 41条の15の5   生命保険料控除の特例（同。23歳未満の扶養親族がいる場合）
 //   租税特別措置法 31条・32条・37条の10・37条の11・8条の4  分離課税
 //   地方税法 34条・35条・314条の2・314条の3  住民税の所得控除・所得割の税率
+//   地方税法 24条の5・295条・附則3条の3      所得割の非課税と、その上の頭打ち（調整措置）
 //   地方税法 37条・314条の6                  調整控除（人的控除差額表）
 //   地方税法 37条の2第11項1号                人的控除差調整額
 //   地方税法 20条の4の2                      端数計算
@@ -614,6 +615,40 @@ export function calc_jinteki_kojo_sa_chosei_gaku(sagaku_37_1_i, kiso_kojo_shotok
   );
 }
 
+/**
+ * 所得割が非課税かどうかを判定する。地方税法24条の5第1項2号・295条1項2号、附則3条の3第1項・4項。
+ *
+ * ★人数は同一生計配偶者と扶養親族。【16歳未満も数える】（扶養控除の対象かどうかとは別）。
+ *   本人の合計所得金額が1,000万円を超えていても配偶者は数える（控除対象配偶者ではなく同一生計配偶者）。
+ *   合計所得要件を超える配偶者・特定親族は数えない。要件は住民税側の表（table）で見る。
+ * ★gokei は住民税の合計所得金額。分離課税の所得は特別控除前で入る
+ *   （附則33条の2・34条・35条・35条の2・35条の2の2の読替え）。退職所得は現年分離課税なので入らない。
+ * ★未成年者・生活扶助も非課税だが入力欄が無い。画面で注意を出す。
+ *
+ * 戻り値 riyu：null＝非課税でない／"honnin"＝障害者・寡婦・ひとり親／"gendo"＝人数による限度額以下
+ */
+export function judge_shotokuwari_hikazei(jinteki, gokei, setting, table) {
+  const h = jinteki["haigusha"];
+  const ninzu =
+    (h && h["gokei_shotoku"] <= table["同一生計配偶者の合計所得要件"] ? 1 : 0) +
+    jinteki["fuyo_shinzoku"].filter((f) => is_fuyo_shinzoku(f, table)).length;
+  const gendo_gaku =
+    setting["1人あたりの額"] * (ninzu + 1) +
+    setting["加算額"] +
+    (ninzu > 0 ? setting["扶養親族等がある場合の加算額"] : 0);
+
+  const honnin_gaito =
+    jinteki["honnin_shogaisha"] || jinteki["honnin_kafu"] || jinteki["honnin_hitorioya"];
+  const honnin_joge = setting["障害者・未成年者・寡婦・ひとり親の合計所得の上限"];
+  let riyu = null;
+  if (honnin_gaito && gokei <= honnin_joge) {
+    riyu = "honnin";
+  } else if (gokei <= gendo_gaku) {
+    riyu = "gendo";
+  }
+  return { riyu, ninzu, gendo_gaku, honnin_joge };
+}
+
 /** 調整控除。地方税法37条・314条の6。前年の合計所得金額2,500万円超は適用しない。 */
 export function calc_chosei_kojo(
   gokei_kazei_shotoku,
@@ -650,6 +685,13 @@ export function calc_shotokuzei_engine(input, tables) {
   const rv = pick_version(tables.income_tax["版"], input.nen);
   if (!sv || !jv || !bv || !rv) {
     return { ok: false, riyu: `${input.nen}年分は収録していません。` };
+  }
+  // ★判定を黙って飛ばすと、非課税の世帯に限度額が出る。古い数値表が端末に残っているときに起こる
+  if (!jv["所得割の非課税"]) {
+    return {
+      ok: false,
+      riyu: "住民税の数値表が古いままです。電波の良い所で開き直してください。",
+    };
   }
   // 復興特別所得税の率は income_tax_rates.json から取る（shotokuzei.json の同名キーは読んでいない）
   const fz = fuka_zeiritsu(rv);
@@ -778,12 +820,16 @@ export function calc_shotokuzei_engine(input, tables) {
     j_jinteki.gokei +
     Object.values(j_butsuteki).reduce((a, b) => a + b, 0);
 
-  // ★所得控除を総所得金額から控除しきれない場合（分離課税所得から控除する場合）は扱わない
-  if (s_kojo_gokei > sogo || j_kojo_gokei > sogo) {
+  // ★所得控除を総所得金額から控除しきれず、分離課税の所得や退職所得から控除する場合は扱わない。
+  //   どちらも無ければ、課税総所得金額を0として続ける（所得税は0円でも住民税はかかることがある）
+  const hoka_shotoku_ari =
+    (input.taishoku_shotoku_kingaku ?? 0) > 0 ||
+    bunri.some((b) => b["shotoku_kingaku"] > 0 || b["kazei_hyojun"] > 0);
+  if (hoka_shotoku_ari && (s_kojo_gokei > sogo || j_kojo_gokei > sogo)) {
     return {
       ok: false,
       riyu:
-        "所得控除が総所得金額を超えています。分離課税の所得から所得控除を差し引く計算は" +
+        "所得控除が総所得金額を超えています。残りを分離課税の所得や退職所得から差し引く計算は" +
         "このツールでは扱いません。",
     };
   }
@@ -823,6 +869,13 @@ export function calc_shotokuzei_engine(input, tables) {
     gokei_shotoku.juminzei,
     jv["調整控除"],
     input.shitei_toshi,
+  );
+
+  const hikazei = judge_shotokuwari_hikazei(
+    input.jinteki,
+    gokei_shotoku.juminzei,
+    jv["所得割の非課税"],
+    jv["所得控除"],
   );
 
   const jr = jv["所得割の税率パーセント"];
@@ -889,6 +942,8 @@ export function calc_shotokuzei_engine(input, tables) {
     },
 
     juminzei: {
+      // ★下の shotokuwari は、非課税・頭打ちを反映する前の計算上の額（20%上限の分母がこの額のため）
+      hikazei,
       jinteki_kojo_meisai: j_jinteki.meisai,
       butsuteki_kojo_meisai: j_butsuteki,
       shotoku_kojo_gokei: j_kojo_gokei,

@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import {
   build_fuyo_shinzoku,
   calc_furusato,
+  needs_16miman_kakunin,
   pick_wariai,
   calc_joge_a,
 } from "../src/calc/furusato.js";
@@ -458,7 +459,7 @@ describe("⑤ 回帰テスト", () => {
     // なので、基礎控除が48万円を下回る（合計所得2,400万円超）と差引が負になりうる。
     // 総合課税だけで2,400万円を超えると課税総所得金額も大きく差引は正になるため、
     // 負になるのは分離課税があるときに限られ、そのときは必ず附則5条の5が働く。
-    // ＝【11項2号の90％は、このエンジンでは到達しない】
+    // 分離課税が無いときに負になるのは、所得税の課税総所得金額が0の層だけで、そこは2号の90％になる（v28）
     const inp = input({
       kyuyo_shunyu: 3700000,
       bunri: [{ kubun: "tochi_choki", shotoku_kingaku: 25000000, kazei_hyojun: 25000000 }],
@@ -483,9 +484,10 @@ describe("⑤ 回帰テスト", () => {
       tables,
     );
     assert.equal(tanki.seishiki.wariai_percent, 59.37);
-    // 同じ入力から分離課税だけを外すと、エンジンの打ち切りに当たる（＝2号に落ちない）
+    // 同じ入力から分離課税だけを外すと、所得税は0円で住民税だけがかかり、2号の90％になる
     const bunri_nashi = calc_furusato({ ...inp, bunri: [] }, tables);
-    assert.equal(bunri_nashi.ok, false);
+    assert.equal(bunri_nashi.seishiki.wariai_percent, 90);
+    assert.equal(bunri_nashi.seishiki.wariai_konkyo, "地方税法37条の2第11項2号");
   });
 
   test("★令和7年分と令和8年分で限度額が変わる（令和8年度改正）", () => {
@@ -504,29 +506,19 @@ describe("⑤ 回帰テスト", () => {
     assert.match(r.riyu, /収録/);
   });
 
-  test("所得控除が総所得金額を超える場合はエンジンの理由をそのまま返す", () => {
-    const r = calc_furusato(input({ kyuyo_shunyu: 700000 }), tables);
+  test("分離課税があり、所得控除が総所得金額を超える場合は、エンジンの理由をそのまま返す", () => {
+    const r = calc_furusato(
+      input({
+        kyuyo_shunyu: 700000,
+        bunri: [{ kubun: "jojo_joto", shotoku_kingaku: 5000000, kazei_hyojun: 5000000 }],
+      }),
+      tables,
+    );
     assert.equal(r.ok, false);
     assert.match(r.riyu, /所得控除/);
   });
 
-  test("★所得割額が0になる入力は、その手前でエンジンの打ち切りに当たる（到達しない分岐）", () => {
-    // 住民税の課税総所得金額が0になるのは「総所得金額＝住民税の所得控除」のときだが、
-    // 所得税の基礎控除（62万円＋措置法の加算）は住民税の基礎控除（43万円）より必ず大きいので、
-    // その入力では先に「所得控除が総所得金額を超えています」でエンジンが止まる。
-    // したがって calc_furusato の kojo_nashi は防御的な分岐であり、通常は到達しない。
-    // 到達しないことをここで固定しておく（到達するようになったら控除額の関係が変わっている）。
-    let saigo_no_ng = null;
-    let saisho_no_ok = null;
-    for (let shunyu = 1000000; shunyu <= 2000000; shunyu += 10000) {
-      const r = calc_furusato(input({ kyuyo_shunyu: shunyu }), tables);
-      if (!r.ok) saigo_no_ng = shunyu;
-      else if (saisho_no_ok === null) saisho_no_ok = r;
-    }
-    assert.ok(saigo_no_ng !== null, "打ち切りになる入力が1つも無い");
-    assert.equal(saisho_no_ok.kojo_nashi, false);
-    assert.ok(saisho_no_ok.engine.juminzei.shotokuwari.gokei > 0);
-    // 割合が決まらないケース（課税総所得金額も分離課税も無い）も同じ理由で到達しない
+  test("課税総所得金額も分離課税も無ければ、割合は決まらない", () => {
     assert.equal(pick_wariai(0, 0, [], TOKUREI).wariai_percent, null);
   });
 
@@ -540,6 +532,214 @@ describe("⑤ 回帰テスト", () => {
   test("適用年分の表示がふるさと納税の版から出る", () => {
     const r = calc_furusato(input({ kyuyo_shunyu: 5000000, butsuteki: { ...input().butsuteki, shakai_hoken_ryo: 700000 } }), tables);
     assert.equal(r.tekiyo_nenbun_hyoji, fv["適用年分表示"]);
+  });
+});
+
+// ------------------------------------------------------------ ⑤の2 所得割の非課税と頭打ち（v28）
+//
+// 期待値は地方税法附則3条の3・24条の5・295条・37条の2第11項2号から手で計算した。
+// 所得は事業所得で直接与える（給与所得控除の刻みに邪魔されずに境界を1円単位で置くため）。
+
+describe("⑤の2 所得割の非課税・頭打ち・低い層", () => {
+  const J = input().jinteki;
+  const kodomo = (n) =>
+    Array.from({ length: n }, () => ({ nenrei: 10, gokei_shotoku: 0, shogaisha: null }));
+  const tsuma = (gokei_shotoku = 0) => ({ nenrei: 40, gokei_shotoku, shogaisha: null });
+  const keisan = (jigyo_shotoku, jinteki = {}, over = {}) =>
+    calc_furusato(input({ jigyo_shotoku, jinteki: { ...J, ...jinteki }, ...over }), tables);
+  const kazoku4 = { haigusha: tsuma(), fuyo_shinzoku: kodomo(3) };
+
+  test("★配偶者と16歳未満3人・給与300万円は非課税で、限度額を出さない（v27 は出していた）", () => {
+    // 給与所得 202万円 ≦ 35万円×5＋10万円＋32万円＝217万円
+    const r = calc_furusato(input({ kyuyo_shunyu: 3000000, jinteki: { ...J, ...kazoku4 } }), tables);
+    assert.equal(r.ok, true);
+    assert.equal(r.engine.juminzei.hikazei.gendo_gaku, 2170000);
+    assert.equal(r.kojo_nashi, true);
+    assert.equal(r.seishiki.gendo_gaku, 0);
+    assert.equal(r.kani.gendo_gaku, 0);
+    assert.equal(r.seishiki.nashi_riyu, "hikazei_gendo");
+  });
+
+  test("非課税限度額：ちょうどは非課税、1円超は非課税でない（人数0・1・4）", () => {
+    for (const [jinteki, gendo] of [
+      [{}, 450000],
+      [{ haigusha: tsuma() }, 1120000],
+      [kazoku4, 2170000],
+    ]) {
+      const choudo = keisan(gendo, jinteki);
+      assert.equal(choudo.engine.juminzei.hikazei.gendo_gaku, gendo);
+      assert.equal(choudo.engine.juminzei.hikazei.riyu, "gendo", `${gendo}円`);
+      assert.equal(keisan(gendo + 1, jinteki).engine.juminzei.hikazei.riyu, null, `${gendo}円の1円超`);
+    }
+  });
+
+  test("★人数の合計所得要件は年分で違う（配偶者の所得60万円：令和7年分は数えない・令和8年分は数える）", () => {
+    const r8 = keisan(1000000, { haigusha: tsuma(600000) });
+    assert.equal(r8.engine.juminzei.hikazei.ninzu, 1);
+    assert.equal(r8.kojo_nashi, true);
+    // 令和7年分：課税 100万−43万−33万＝24万円。所得割 24,000−2,500＝21,500円。
+    // 21,500×20％÷90％＋2,000＝6,777円 → 6,000円
+    const r7 = keisan(1000000, { haigusha: tsuma(600000) }, { nen: NEN_R7 });
+    assert.equal(r7.engine.juminzei.hikazei.ninzu, 0);
+    assert.equal(r7.seishiki.gendo_gaku, 6000);
+  });
+
+  test("★人数の要件は住民税側の表で見る（所得税側の表を変えても動かない）", () => {
+    const zure = structuredClone(tables);
+    for (const v of zure.shotokuzei["版"]) v["人的控除"]["同一生計配偶者の合計所得要件"] = 0;
+    const r = calc_furusato(
+      input({ jigyo_shotoku: 1000000, jinteki: { ...J, haigusha: tsuma(600000) } }), zure);
+    assert.equal(r.engine.juminzei.hikazei.ninzu, 1);
+  });
+
+  test("合計所得要件を超える特定親族は人数に入れない", () => {
+    const f = [{ nenrei: 20, gokei_shotoku: 700000, shogaisha: null }];
+    assert.equal(keisan(1000000, { fuyo_shinzoku: f }).engine.juminzei.hikazei.ninzu, 0);
+  });
+
+  test("障害者・寡婦・ひとり親：合計所得135万円ちょうどは非課税、1円超は非課税でない", () => {
+    for (const jinteki of [
+      { honnin_shogaisha: "ippan" },
+      { honnin_shogaisha: "tokubetsu" },
+      { honnin_kafu: true },
+      { honnin_hitorioya: "chichi" },
+      { honnin_hitorioya: "haha" },
+    ]) {
+      const choudo = keisan(1350000, jinteki);
+      assert.equal(choudo.seishiki.nashi_riyu, "hikazei_honnin");
+      const cho = keisan(1350001, jinteki);
+      assert.equal(cho.engine.juminzei.hikazei.riyu, null);
+      assert.ok(cho.seishiki.gendo_gaku > 0);
+    }
+    // 障害者で135万円を超えていても、扶養親族の人数による限度額以下なら非課税
+    const r = keisan(1400000, { ...kazoku4, honnin_shogaisha: "ippan" });
+    assert.equal(r.seishiki.nashi_riyu, "hikazei_gendo");
+  });
+
+  test("★分離課税の所得は特別控除前の額で合計に入り、所得割にも入る", () => {
+    const jinteki = { haigusha: tsuma(), fuyo_shinzoku: kodomo(1) }; // 限度額147万円
+    assert.equal(keisan(1450000, jinteki).kojo_nashi, true);
+    // 課税 145万−76万＝69万円。69,000−5,000＋分離5,000＝69,000円 ≦ 155万−147万＝80,000円
+    // 割合は 69万−(10万＋56万)＝3万円 → 84.895％。69,000×20％÷84.895％＋2,000＝18,255円
+    const b = (kazei_hyojun) => ({
+      bunri: [{ kubun: "jojo_joto", shotoku_kingaku: 100000, kazei_hyojun }],
+    });
+    assert.equal(keisan(1450000, jinteki, b(100000)).seishiki.gendo_gaku, 18000);
+    // 特別控除で課税標準が0でも、合計には入る。64,000×20％÷84.895％＋2,000＝17,077円
+    assert.equal(keisan(1450000, jinteki, b(0)).seishiki.gendo_gaku, 17000);
+  });
+
+  test("★頭打ち：所得割＝合計−限度額ちょうどは働かず、1円下で働く", () => {
+    // 課税 156万1千円。所得割 156,100−5,000＝151,100円。232万1,100−217万＝151,100円
+    const choudo = keisan(2321100, kazoku4);
+    assert.equal(choudo.engine.juminzei.shotokuwari.gokei, 151100);
+    assert.equal(choudo.seishiki.nashi_riyu, null);
+    assert.equal(choudo.seishiki.gendo_gaku, 37000); // 151,100×20％÷84.895％＋2,000＝37,597円
+    const shita = keisan(2321099, kazoku4);
+    assert.equal(shita.seishiki.nashi_riyu, "atamauchi");
+    assert.equal(shita.seishiki.gendo_gaku, 0);
+    assert.equal(shita.atamauchi_gaku, 151099);
+  });
+
+  test("★低い層：所得税が0円でも住民税がかかるなら、90％で限度額を出す", () => {
+    // 所得80万円 ＜ 所得税の基礎控除104万円。住民税は 80万−43万＝37万円、37,000−2,500＝34,500円
+    // 34,500×20％÷90％＋2,000＝9,666円
+    const r = keisan(800000);
+    assert.equal(r.engine.shotokuzei.sanshutsu_zeigaku, 0);
+    assert.equal(r.seishiki.wariai_percent, 90);
+    assert.equal(r.seishiki.gendo_gaku, 9000);
+    assert.equal(r.kani.wariai_percent, 90);
+    assert.equal(r.kani.gendo_gaku, 9000);
+    assert.equal(r.seishiki.uchiwake.jiko_futan_ni_osamaru, true);
+    assert.equal(r.miseinen_chui, true);
+  });
+
+  test("未成年者の注意は、合計所得135万円以下で限度額を出すときだけ", () => {
+    assert.equal(keisan(1350000).miseinen_chui, true);
+    assert.equal(keisan(1350001).miseinen_chui, false);
+    assert.equal(keisan(450000).miseinen_chui, false);
+  });
+
+  test("限度額が自己負担額（2,000円）以下になるときは、控除なしとして返す", () => {
+    // 課税3万円。所得割 3,000−1,500＝1,500円。1,500×20％÷90％＋2,000＝2,333円 → 2,000円
+    const r = keisan(460000);
+    assert.equal(r.seishiki.nashi_riyu, "shougaku");
+    assert.equal(r.seishiki.gendo_gaku, 0);
+    assert.equal(r.kojo_nashi, true);
+  });
+
+  test("給与70万円（所得0円）は非課税として返す", () => {
+    const r = calc_furusato(input({ kyuyo_shunyu: 700000 }), tables);
+    assert.equal(r.ok, true);
+    assert.equal(r.seishiki.nashi_riyu, "hikazei_gendo");
+  });
+
+  test("退職所得があり、所得控除が総所得金額を超えるときは止める", () => {
+    assert.equal(keisan(800000, {}, { taishoku_shotoku_kingaku: 1 }).ok, false);
+  });
+
+  test("★令和7年分でも境界は同じ（限度額・135万円とも、ちょうどは非課税・1円超は非課税でない）", () => {
+    const r7 = { nen: NEN_R7 };
+    for (const [jinteki, gendo] of [
+      [{}, 450000],
+      [{ haigusha: tsuma() }, 1120000],
+      [kazoku4, 2170000],
+      [{ honnin_kafu: true }, 1350000],
+    ]) {
+      assert.notEqual(keisan(gendo, jinteki, r7).engine.juminzei.hikazei.riyu, null, `${gendo}円`);
+      assert.equal(keisan(gendo + 1, jinteki, r7).engine.juminzei.hikazei.riyu, null, `${gendo}円の1円超`);
+    }
+  });
+
+  test("★退職所得は非課税・頭打ちの判定に入れない（住民税は現年分離課税）", () => {
+    // 所得控除が総所得を超えないよう、社会保険料なし・令和8年分で所得を置く
+    const taishoku = { taishoku_shotoku_kingaku: 1000000 };
+    assert.equal(keisan(2170000, kazoku4, taishoku).seishiki.nashi_riyu, "hikazei_gendo");
+    const r = keisan(2321099, kazoku4, taishoku);
+    assert.equal(r.seishiki.nashi_riyu, "atamauchi");
+    assert.equal(r.atamauchi_gaku, 151099);
+  });
+
+  test("★税率の境目をまたぐときは、実際の自己負担を返す（一致すると言わない）", () => {
+    // 給与524万円・社会保険料759,800円。所得税の課税 1,952,000円。限度額65,000円→対象63,000円
+    // 所得税 (2,000×10％＋61,000×5％)×1.021＝3,318.25　基本 6,300　特例 63,000×79.79％＝50,267.7
+    // 自己負担 65,000−59,885.95＝5,114.05円
+    const r = calc_furusato(
+      input({ kyuyo_shunyu: 5240000, butsuteki: { ...input().butsuteki, shakai_hoken_ryo: 759800 } }), tables);
+    assert.equal(r.seishiki.gendo_gaku, 65000);
+    assert.equal(r.seishiki.uchiwake.jiko_futan_ni_osamaru, false);
+    assert.equal(Math.round(r.seishiki.uchiwake.jiko_futan_jissai), 5114);
+  });
+
+  test("総所得から引ききれない寄附金控除は、分離課税の税率で軽減を見積もる", () => {
+    // 事業所得145万円・配偶者と16歳未満1人・上場株式10万円：所得税の課税 145万−142万＝3万円
+    // 限度額18,000円→対象16,000円は3万円に収まる＝5％
+    const jinteki = { haigusha: tsuma(), fuyo_shinzoku: kodomo(1) };
+    const b = { bunri: [{ kubun: "jojo_joto", shotoku_kingaku: 100000, kazei_hyojun: 100000 }] };
+    assert.ok(Math.abs(keisan(1450000, jinteki, b).seishiki.uchiwake.shotokuzei - 16000 * 0.05 * 1.021) < 0.01);
+    // 社会保険料25,000円を足すと課税5,000円。5,000×5％＋残り×15％
+    const r = keisan(1450000, jinteki, { ...b, butsuteki: { ...input().butsuteki, shakai_hoken_ryo: 25000 } });
+    const d = r.seishiki.gendo_gaku - 2000;
+    assert.ok(Math.abs(r.seishiki.uchiwake.shotokuzei - (250 + (d - 5000) * 0.15) * 1.021) < 0.01);
+  });
+
+  test("16歳未満の入れ忘れの確認は、いれば限度額がなくなる所得のときだけ", () => {
+    const kakunin = (jigyo_shotoku, jinteki) => {
+      const i = input({ jigyo_shotoku, jinteki: { ...J, ...jinteki } });
+      return needs_16miman_kakunin(i, tables, calc_furusato(i, tables));
+    };
+    assert.equal(kakunin(2020000, { haigusha: tsuma() }), true);
+    assert.equal(kakunin(4000000, { haigusha: tsuma() }), false);
+    assert.equal(kakunin(2020000, { haigusha: tsuma(), fuyo_shinzoku: kodomo(1) }), false);
+    assert.equal(kakunin(450000, {}), false); // すでに限度額なし
+  });
+
+  test("★非課税の数値が data に無いときは、判定を飛ばさずに止める", () => {
+    const furui = structuredClone(tables);
+    for (const v of furui.juminzei["版"]) delete v["所得割の非課税"];
+    const r = calc_furusato(input({ kyuyo_shunyu: 5000000 }), furui);
+    assert.equal(r.ok, false);
+    assert.match(r.riyu, /電波/);
   });
 });
 

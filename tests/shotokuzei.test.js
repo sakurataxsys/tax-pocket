@@ -587,10 +587,11 @@ describe("② 境界値", () => {
     assert.equal(haha, 100000);
   });
 
-  test("所得控除が総所得金額を超える入力はok:falseになる", () => {
+  test("分離課税があり、所得控除が総所得金額を超える入力はok:falseになる", () => {
     const r = calc_shotokuzei_engine(
       input({
         jigyo_shotoku: 100000,
+        bunri: [{ kubun: "jojo_joto", shotoku_kingaku: 1000000, kazei_hyojun: 1000000 }],
         butsuteki: {
           shakai_hoken_ryo: 10000000,
           shokibo_kyosai: 0,

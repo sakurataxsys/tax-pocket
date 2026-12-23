@@ -7,6 +7,7 @@
 // 根拠条文（URL は data/furusato.json の「出典」に記載）
 //   地方税法 37条の2第1項・314条の7第1項      基本控除（10％）と寄附金額の30％の上限
 //   地方税法 37条の2第11項・314条の7第11項    特例控除（割合表・20％の上限・1号〜3号）
+//   地方税法附則 3条の3・法24条の5・295条      所得割の非課税と頭打ち（判定は shotokuzei.js）
 //   地方税法附則 5条の5                        2号・3号等に該当する場合の割合（最も低い割合）
 //   地方税法附則 5条の6                        割合の読替え（84.895％ ほか）
 //   地方税法附則 34条2項・3項4号               長期譲渡所得の金額（特別控除前）と読替え
@@ -15,7 +16,7 @@
 // 金額・割合はこのファイルに書かない。すべて data/*.json から受け取る（設計原則3）。
 
 import { pick_version } from "./version_pick.js";
-import { calc_shotokuzei_engine } from "./shotokuzei.js";
+import { calc_shotokuzei_engine, calc_shotokuzei_gaku } from "./shotokuzei.js";
 import { fuka_zeiritsu } from "./fuka_zeiritsu.js";
 
 /** 上限つきの区分表から、値が収まる行を取り出す。上限 null は「上限なし」。 */
@@ -104,17 +105,36 @@ export function calc_joge_a(shotokuwari_gokei, wariai_percent, tokurei, jiko_fut
 }
 
 /**
+ * 寄附による所得税（付加税を除く）の軽減額。寄附の前と後の税額の差で出す。
+ *
+ * ★「限界税率 × 額」にしない。寄附で課税所得が税率の境目をまたぐと、下の区分に落ちた分は低い税率でしか
+ *   軽くならず、自己負担が2,000円を大きく超える（給与1,354万円・単身で約3万5千円になる例がある）。
+ *   v27 まではこれを「一致します」と表示していた（判断ログ D-50）。
+ * ★総所得から引ききれない分は分離課税の所得から引くが、どの所得から引くかの順は追わず、
+ *   いちばん低い税率で見積もる（自己負担を少なく見せないため）。退職所得から引く分は見ない。
+ */
+function calc_shotokuzei_keigen(taisho, kazei_sogo, sokusan, bunri_list) {
+  const go = Math.max(kazei_sogo - taisho, 0);
+  const sogo_bun = calc_shotokuzei_gaku(kazei_sogo, sokusan) - calc_shotokuzei_gaku(go, sokusan);
+  const amari = Math.max(taisho - kazei_sogo, 0);
+  const kazei_ari = bunri_list.filter((b) => b.kazei > 0);
+  if (amari <= 0 || kazei_ari.length === 0) return sogo_bun;
+  const ritsu = Math.min(...kazei_ari.map((b) => b.ritsu_percent));
+  const waku = kazei_ari.reduce((x, b) => x + b.kazei, 0);
+  return sogo_bun + (Math.min(amari, waku) * ritsu) / 100;
+}
+
+/**
  * 3つの控除の内訳を出す。限度額まで寄附したものとして計算する。
  *
- * ★合計が「寄附額 − 自己負担額」に一致しないことがある。
- *   所得税の限界税率 × 1.021 ＋ 10％ ＋ 割合 が 100％になるのは、正式方式の割合の区分と
- *   所得税の税率の区分が一致するときだけで、生命保険料控除・地震保険料控除・ふるさと納税以外の
- *   寄附金控除があると引き値がずれて区分が分かれることがある（判断ログ D-29）。
- *   一致しないときは、どの寄附額でも自己負担が2,000円ちょうどにはならない。
+ * ★合計が「寄附額 − 自己負担額」に一致しないことがある。理由は2つ。
+ *   ① 正式方式の割合の区分と所得税の税率の区分が分かれている（判断ログ D-29）
+ *   ② 寄附で課税所得が下がり、所得税の税率の境目をまたぐ
+ *   一致しないときの実際の自己負担を jiko_futan_jissai で返す。
  */
-function calc_uchiwake(gendo_gaku, wariai_percent, genkai_zeiritsu, fukko_joritsu, kihon_ritsu, jiko_futan) {
+function calc_uchiwake(gendo_gaku, wariai_percent, shotokuzei_keigen, fukko_joritsu, kihon_ritsu, jiko_futan) {
   const taisho = Math.max(gendo_gaku - jiko_futan, 0);
-  const shotokuzei = (taisho * genkai_zeiritsu * fukko_joritsu) / 100;
+  const shotokuzei = shotokuzei_keigen(taisho) * fukko_joritsu;
   const juminzei_kihon = (taisho * kihon_ritsu) / 100;
   const juminzei_tokurei = (taisho * wariai_percent) / 100;
   const gokei = shotokuzei + juminzei_kihon + juminzei_tokurei;
@@ -124,6 +144,7 @@ function calc_uchiwake(gendo_gaku, wariai_percent, genkai_zeiritsu, fukko_jorits
     juminzei_kihon,
     juminzei_tokurei,
     gokei,
+    jiko_futan_jissai: gendo_gaku - gokei,
     // 円未満の丸め誤差を拾わないよう1円の幅を持たせる
     jiko_futan_ni_osamaru: Math.abs(gokei - taisho) < 1,
   };
@@ -158,7 +179,18 @@ export function calc_furusato(input, tables) {
     return { ok: false, riyu: "所得税の税率表の形が崩れています。事務所に知らせてください。" };
   }
   const fukko_joritsu = 1 + fz.gokei / 100;
-  const genkai_zeiritsu = engine.shotokuzei.genkai_zeiritsu_percent;
+  const bv = pick_version(tables.bunri_kazei["版"], input.nen);
+  const bunri_list = (input.bunri ?? []).map((b) => ({
+    kazei: b["kazei_hyojun"],
+    ritsu_percent: bv["区分"].find((k) => k["key"] === b["kubun"])["所得税率パーセント"],
+  }));
+  const shotokuzei_keigen = (taisho) =>
+    calc_shotokuzei_keigen(
+      taisho,
+      engine.shotokuzei.kazei_sogo_shotoku_kingaku,
+      rv["速算表"],
+      bunri_list,
+    );
 
   const chui = [...engine.chui];
 
@@ -194,13 +226,32 @@ export function calc_furusato(input, tables) {
     .filter((b) => b["kazei_hyojun"] > 0 || b["shotoku_kingaku"] > 0)
     .map((b) => b["kubun"]);
 
-  /** 割合を1つ決めて、そこから限度額と内訳を組み立てる */
+  // ── 住民税から引けない場合（地方税法24条の5・295条、附則3条の3）──
+  //
+  // ★附則3条の3第2項・5項により、最終の所得割は【寄附金税額控除をした後の所得割】と
+  //   【合計額 − 非課税限度額】の小さいほうになる。所得割が後者を上回っていると、
+  //   控除しても後者に届くまでは住民税が減らない。自己負担が2,000円で収まる寄附額が無いので、限度額を出さない。
+  const hikazei = engine.juminzei.hikazei;
+  const nokori = engine.gokei_shotoku_kingaku_juminzei - hikazei.gendo_gaku;
+  let kyotsu_riyu = null;
+  if (hikazei.riyu !== null) kyotsu_riyu = `hikazei_${hikazei.riyu}`;
+  else if (shotokuwari > nokori + 0.001) kyotsu_riyu = "atamauchi"; // 0.001は小数の誤差の吸収
+
+  /**
+   * 割合を1つ決めて、そこから限度額と内訳を組み立てる。
+   * nashi_riyu は限度額を出さない理由（出すときは null）：
+   *   hikazei_honnin / hikazei_gendo / atamauchi / shotokuwari_zero / shougaku
+   */
   function build(wariai) {
-    if (wariai.wariai_percent === null || shotokuwari <= 0) {
+    const zero_riyu =
+      kyotsu_riyu ??
+      (wariai.wariai_percent === null || shotokuwari <= 0 ? "shotokuwari_zero" : null);
+    if (zero_riyu !== null) {
       return {
         hikizuru_gaku: wariai.hikizuru_gaku,
         wariai_percent: wariai.wariai_percent,
         wariai_konkyo: wariai.konkyo,
+        nashi_riyu: zero_riyu,
         gendo_gaku: 0,
         gendo_gaku_riron: 0,
         kimete: null,
@@ -211,8 +262,12 @@ export function calc_furusato(input, tables) {
     const a = calc_joge_a(shotokuwari, wariai.wariai_percent, tokurei, jiko_futan);
     const riron = Math.min(a, joge_b, joge_c);
     const kimete = riron === a ? "A" : riron === joge_b ? "B" : "C";
-    const gendo = floor_sen(riron);
+    const maru = floor_sen(riron);
+    // 自己負担額以下の寄附からは何も控除されない
+    const shougaku = maru <= jiko_futan;
+    const gendo = shougaku ? 0 : maru;
     return {
+      nashi_riyu: shougaku ? "shougaku" : null,
       hikizuru_gaku: wariai.hikizuru_gaku,
       wariai_percent: wariai.wariai_percent,
       wariai_konkyo: wariai.konkyo,
@@ -220,10 +275,10 @@ export function calc_furusato(input, tables) {
       gendo_gaku_riron: riron,
       kimete,
       joge: { A: a, B: joge_b, C: joge_c },
-      uchiwake: calc_uchiwake(
+      uchiwake: shougaku ? null : calc_uchiwake(
         gendo,
         wariai.wariai_percent,
-        genkai_zeiritsu,
+        shotokuzei_keigen,
         fukko_joritsu,
         kihon["率パーセント"],
         jiko_futan,
@@ -245,33 +300,43 @@ export function calc_furusato(input, tables) {
   //     住民税の課税総所得金額 − 人的控除差調整額 ＝ 所得税の課税総所得金額
   //                                                 ＋（所得税の物的控除 − 住民税の物的控除）
   //   になる（住民税の基礎控除43万円＋人的控除差の基礎額5万円が、所得税の基礎控除の基準額48万円と
-  //   ちょうど相殺されるため）。つまり両方式の差は【生命保険料控除・地震保険料控除・ふるさと納税
-  //   以外の寄附金控除の所得税と住民税の差】だけで、それらが無ければ両方式は一致する。
-  //   物的控除は住民税のほうが小さいので、正式方式の引き値は簡易方式以上になり、
-  //   割合は同じか小さく、限度額は同じか大きく出る。
+  //   ちょうど相殺されるため）。両方式の差が出るのは次の2つ。
+  //     ① 生命保険料控除・地震保険料控除・ふるさと納税以外の寄附金控除（所得税と住民税で額が違う）
+  //     ② ひとり親（父）・配偶者特別控除・特定親族特別控除（実際の控除差が、37条1号イの表の額より大きい）
+  //   どちらも正式方式の引き値を簡易方式以上にするので、割合は同じか小さく、限度額は同じか大きく出る。
+  //   例外：合計所得金額が大きく所得税の基礎控除が48万円を下回る層では、逆に正式方式のほうが小さくなる。
+  //   所得税の課税総所得金額が0なら限界税率は0％なので、表の84.895％ではなく90％を使う
+  //   （表を使うと簡易方式のほうが大きくなる）。
   const kazei_sogo_shotokuzei = engine.shotokuzei.kazei_sogo_shotoku_kingaku;
+  const kani_shotokuzei_zero = kazei_sogo_shotokuzei <= 0 && bunri_kubun_list.length === 0;
   const kani = build({
-    wariai_percent: wariai_from_table(kazei_sogo_shotokuzei, tokurei),
-    konkyo: "民間の近似（所得税の課税総所得金額で割合表を引く）",
+    wariai_percent: kani_shotokuzei_zero
+      ? tokurei["課税総所得を有し差引が負の場合の割合パーセント"]
+      : wariai_from_table(kazei_sogo_shotokuzei, tokurei),
+    konkyo: kani_shotokuzei_zero
+      ? "民間の近似（所得税がかからないため90％）"
+      : "民間の近似（所得税の課税総所得金額で割合表を引く）",
     hikizuru_gaku: kazei_sogo_shotokuzei,
   });
 
   if (seishiki.uchiwake && !seishiki.uchiwake.jiko_futan_ni_osamaru) {
     chui.push(
-      "正式方式の割合の区分と所得税の税率の区分が分かれているため、自己負担は2,000円ちょうどには" +
-        "なりません（生命保険料控除・地震保険料控除・ほかの寄附金控除があるときに起こります）。",
+      "自己負担が2,000円ちょうどにならないのは、寄附で課税所得が所得税の税率の境目をまたぐときや、" +
+        "正式方式の割合の区分と所得税の税率の区分が分かれるときです（後者は生命保険料控除・地震保険料控除・ほかの寄附金控除・配偶者特別控除・" +
+        "特定親族特別控除・ひとり親控除（父）などがあるときに起こります）。",
     );
   }
-  chui.push(
-    "限度額まで寄附したときの所得税の軽減額は、寄附による所得控除で課税所得の区分が下がる場合の" +
-      "税率の変化までは追っていません。",
-  );
-
   return {
     ok: true,
     tekiyo_nenbun_hyoji: fv["適用年分表示"],
     juminzei_nendo_hyoji: engine.juminzei_nendo_hyoji,
-    kojo_nashi: shotokuwari <= 0 || seishiki.wariai_percent === null,
+    kojo_nashi: seishiki.nashi_riyu !== null,
+    // 頭打ちの額（合計額 − 非課税限度額）。頭打ちでないときは null
+    atamauchi_gaku: kyotsu_riyu === "atamauchi" ? nokori : null,
+    // 未成年者は135万円以下なら非課税だが入力欄が無いので、限度額を出すときに画面で注意する
+    miseinen_chui:
+      seishiki.nashi_riyu === null &&
+      engine.gokei_shotoku_kingaku_juminzei <= hikazei.honnin_joge,
     jiko_futan,
     seishiki,
     kani,
@@ -279,6 +344,27 @@ export function calc_furusato(input, tables) {
     engine,
     chui,
   };
+}
+
+/**
+ * 16歳未満の入れ忘れを確かめるべきか。0人で限度額が出ていて、3人いれば非課税・頭打ちになるとき true。
+ * ★0人と未入力は画面で区別できず、入れ忘れると非課税の世帯に限度額が出る。
+ */
+export function needs_16miman_kakunin(input, tables, r) {
+  if (!r.ok || r.kojo_nashi) return false;
+  if (input.jinteki["fuyo_shinzoku"].some((f) => f["nenrei"] < 16)) return false;
+  const kodomo = { nenrei: 10, gokei_shotoku: 0, shogaisha: null };
+  const moshi = calc_furusato(
+    {
+      ...input,
+      jinteki: {
+        ...input.jinteki,
+        fuyo_shinzoku: [...input.jinteki["fuyo_shinzoku"], kodomo, kodomo, kodomo],
+      },
+    },
+    tables,
+  );
+  return moshi.ok && moshi.kojo_nashi;
 }
 
 /**
