@@ -14,3 +14,13 @@ export function pick_version(versions, nen) {
     ) ?? null
   );
 }
+
+/**
+ * 画面を開いたときに選んでおく年分。今日の年にし、収録範囲の外なら近い端に寄せる。
+ * ★「収録の最大」を既定にすると、翌年分を年内に足した瞬間に、今年の相談で翌年分が出る。
+ */
+export function kitei_nen(nen_list, kotoshi) {
+  const saidai = Math.max(...nen_list);
+  const saisho = Math.min(...nen_list);
+  return Math.min(Math.max(kotoshi, saisho), saidai);
+}

@@ -18,6 +18,8 @@
 //   所得税法 89条          税率（課税総所得金額と課税退職所得金額に共通・累進）
 //   租税特別措置法 41条の16の2   基礎控除の特例（令和7年分以後の上乗せ）
 //   租税特別措置法 41条の3の11   所得金額調整控除
+//   租税特別措置法 29条の4       給与所得控除の最低控除額等の特例（令和8年分・令和9年分）
+//   租税特別措置法 41条の15の5   生命保険料控除の特例（同。23歳未満の扶養親族がいる場合）
 //   租税特別措置法 31条・32条・37条の10・37条の11・8条の4  分離課税
 //   地方税法 34条・35条・314条の2・314条の3  住民税の所得控除・所得割の税率
 //   地方税法 37条・314条の6                  調整控除（人的控除差額表）
@@ -83,11 +85,24 @@ function floor_to_step(value, step, minus) {
  *   そこで区間の開始額で下限を止める（令和7年分は開始額1,900,000が4,000の倍数なので何も起きない）。
  *
  * 660万円以上は3項の速算式で、別表第五の備考により1円未満切捨て。
+ *
+ * ★令和8年分・令和9年分は、収入69万1千円以上220万円未満を措置法29条の4第2項が
+ *   別表第五に代えて定める（最低74万円控除）。data に「最低控除額等の特例」がある版だけで効く。
+ *   220万円ちょうどは別表第五でも74万円控除になり、特例とつながる。
  */
 export function calc_kyuyo_shotoku(shunyu, setting) {
   if (shunyu <= 0) return { kingaku: 0, besshi5: false };
   const b5 = setting["別表第五"];
   const sokusan = setting["速算表"];
+
+  const tokurei = setting["最低控除額等の特例"];
+  if (tokurei && shunyu >= tokurei["適用する収入の下限"]) {
+    const kubun = tokurei["区分"].find((k) => shunyu < k["収入の未満"]);
+    if (kubun) {
+      const kingaku = kubun["所得"] ?? shunyu - kubun["収入から引く額"];
+      return { kingaku, besshi5: false, tokurei: true };
+    }
+  }
 
   if (shunyu < b5["適用する収入の上限"]) {
     if (shunyu < b5["所得が零となる収入の上限"]) {
@@ -108,6 +123,24 @@ export function calc_kyuyo_shotoku(shunyu, setting) {
   return { kingaku: Math.floor(shunyu - kojo), besshi5: false };
 }
 
+/** 扶養親族か。所法2条1項34号の合計所得要件（超える19〜22歳は特定親族で、扶養親族ではない） */
+function is_fuyo_shinzoku(f, jinteki_setting) {
+  return f["gokei_shotoku"] <= jinteki_setting["扶養親族の合計所得要件"];
+}
+
+/**
+ * 年齢23歳未満の扶養親族がいるか。
+ * 所得金額調整控除（措法41条の3の11第1項）と生命保険料控除の特例（同41条の15の5第1項）の
+ * 要件が同じ文言なので、判定を1つにする。jinteki_setting は所得税側の「人的控除」。
+ */
+export function has_miman23_fuyo(jinteki, jinteki_setting) {
+  return jinteki["fuyo_shinzoku"].some(
+    (f) =>
+      f["nenrei"] < jinteki_setting["年齢区分"]["特定扶養親族"]["未満"] &&
+      is_fuyo_shinzoku(f, jinteki_setting),
+  );
+}
+
 /**
  * 所得金額調整控除を求める。措法41条の3の11第1項・2項。
  * ★1項 → 2項の順に適用する（2項本文が「前項の規定による控除をした残額」を前提にしている）。
@@ -119,19 +152,19 @@ export function calc_shotoku_kingaku_chosei_kojo(
   nenkin_zasshotoku,
   jinteki,
   setting,
-  nenrei_setting,
+  jinteki_setting,
 ) {
   const ko1_setting = setting["子育て等"];
   let ko1 = 0;
   if (kyuyo_shunyu > ko1_setting["適用する給与収入の下限"]) {
     const taisho =
       jinteki["honnin_shogaisha"] === "tokubetsu" ||
+      has_miman23_fuyo(jinteki, jinteki_setting) ||
       (jinteki["haigusha"] &&
-        jinteki["haigusha"]["shogaisha"] === "tokubetsu") ||
+        jinteki["haigusha"]["shogaisha"] === "tokubetsu" &&
+        jinteki["haigusha"]["gokei_shotoku"] <= jinteki_setting["同一生計配偶者の合計所得要件"]) ||
       jinteki["fuyo_shinzoku"].some(
-        (f) =>
-          f["nenrei"] < ko1_setting["対象年齢未満"] ||
-          f["shogaisha"] === "tokubetsu",
+        (f) => f["shogaisha"] === "tokubetsu" && is_fuyo_shinzoku(f, jinteki_setting),
       );
     if (taisho) {
       const shunyu = Math.min(kyuyo_shunyu, ko1_setting["収入の上限"]);
@@ -344,12 +377,23 @@ export function calc_jinteki_kojo(jinteki, honnin_gokei, table) {
 
 // ── 物的控除 ──────────────────────────────────────────────
 
-/** 生命保険料控除。所法76条／地方税法34条1項5号。3区分それぞれ上限つき、合計にも上限。 */
-export function calc_seimei_hokenryo_kojo(shiharai, setting) {
+/**
+ * 生命保険料控除。所法76条／地方税法34条1項5号。3区分それぞれ上限つき、合計にも上限。
+ *
+ * miman23_fuyo_ari（23歳未満の扶養親族がいる）のとき、data に特例のある版だけ、
+ * 【一般の】新生命保険料の表と、一般の新旧両方の上限が変わる（措法41条の15の5。所法76条1項1号・3号の読替え）。
+ * ★個人年金・介護医療の表と、合計12万円の上限は読み替えられない。住民税にこの特例は無い。
+ *
+ * 1円未満の端数は処理しない（法令に端数の定めが無い。課税所得の千円未満切捨てで吸収される）。
+ */
+export function calc_seimei_hokenryo_kojo(shiharai, setting, miman23_fuyo_ari) {
   // 新旧の両方を支払った場合、その区分の控除額の上限が別に定められている
-  const joge_ryoho = setting["新旧両方を支払った場合の当該区分の上限"];
+  const joge_ryoho_kihon = setting["新旧両方を支払った場合の当該区分の上限"];
+  const tokurei = miman23_fuyo_ari
+    ? setting["23歳未満の扶養親族がいる場合の一般の特例"]
+    : undefined;
 
-  const one = (shin, kyu, shin_t, kyu_t) => {
+  const one = (shin, kyu, shin_t, kyu_t, joge_ryoho) => {
     const gs =
       shin > 0
         ? Math.min(
@@ -372,8 +416,20 @@ export function calc_seimei_hokenryo_kojo(shiharai, setting) {
   const kyu_t = setting["旧生命保険料等"];
   const kaigo_t = setting["介護医療保険料"];
 
-  const seimei = one(shiharai["shin_seimei"] ?? 0, shiharai["kyu_seimei"] ?? 0, shin_t, kyu_t);
-  const nenkin = one(shiharai["shin_nenkin"] ?? 0, shiharai["kyu_nenkin"] ?? 0, shin_t, kyu_t);
+  const seimei = one(
+    shiharai["shin_seimei"] ?? 0,
+    shiharai["kyu_seimei"] ?? 0,
+    tokurei ? tokurei["新生命保険料等"] : shin_t,
+    kyu_t,
+    tokurei ? tokurei["新旧両方を支払った場合の上限"] : joge_ryoho_kihon,
+  );
+  const nenkin = one(
+    shiharai["shin_nenkin"] ?? 0,
+    shiharai["kyu_nenkin"] ?? 0,
+    shin_t,
+    kyu_t,
+    joge_ryoho_kihon,
+  );
   const kaigo =
     (shiharai["kaigo_iryo"] ?? 0) > 0
       ? Math.min(
@@ -627,7 +683,7 @@ export function calc_shotokuzei_engine(input, tables) {
     input.nenkin_zasshotoku,
     input.jinteki,
     sv["所得金額調整控除"],
-    sv["人的控除"]["年齢区分"],
+    sv["人的控除"],
   );
   const kyuyo_go = Math.max(kyuyo.kingaku - chosei.gokei, 0);
   const sogo = calc_sogo_shotoku(input, kyuyo_go);
@@ -643,6 +699,19 @@ export function calc_shotokuzei_engine(input, tables) {
   //   同条2項が「長期譲渡所得の金額」を特別控除をしないで計算した金額と定義している）。
   //   → 30%は gokei_shotoku_kingaku_juminzei、40%は gokei_shotoku_kingaku を使う。判断ログ D-29。
 
+  if (kyuyo.tokurei) {
+    chui.push("給与所得控除の最低控除額の特例（租税特別措置法29条の4）を適用しました。");
+  }
+  const miman23 = has_miman23_fuyo(input.jinteki, sv["人的控除"]);
+  if (
+    miman23 &&
+    input.butsuteki["seimei_hokenryo"]["shin_seimei"] > 0 &&
+    sv["物的控除"]["生命保険料控除"]["23歳未満の扶養親族がいる場合の一般の特例"]
+  ) {
+    chui.push(
+      "23歳未満の扶養親族がいるため、所得税の一般の生命保険料控除に特例（租税特別措置法41条の15の5）を適用しました。",
+    );
+  }
   if (chosei.gokei > 0) chui.push("所得金額調整控除を適用しました。");
   if (bunri.some((b) => b["shotoku_kingaku"] > 0)) {
     chui.push(
@@ -663,6 +732,7 @@ export function calc_shotokuzei_engine(input, tables) {
     seimei: calc_seimei_hokenryo_kojo(
       input.butsuteki["seimei_hokenryo"],
       sv["物的控除"]["生命保険料控除"],
+      miman23,
     ),
     jishin: calc_jishin_hokenryo_kojo(
       input.butsuteki["jishin_hokenryo"],
@@ -693,6 +763,7 @@ export function calc_shotokuzei_engine(input, tables) {
     seimei: calc_seimei_hokenryo_kojo(
       input.butsuteki["seimei_hokenryo"],
       jv["所得控除"]["生命保険料控除"],
+      false, // 住民税に措法41条の15の5の特例は無い
     ),
     jishin: calc_jishin_hokenryo_kojo(
       input.butsuteki["jishin_hokenryo"],

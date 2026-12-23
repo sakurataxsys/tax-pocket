@@ -12,6 +12,10 @@
 //   成立済み・未施行の改正を見落とすと、いま試算する年分を外す（判断ログ D-28）。
 //   そのため、リビジョン一覧から「その年の12月31日までに施行される最後の版」を選ぶ。
 //   選んだ版は必ず画面に出す（人が目で確かめられるようにする）。
+//
+// ★租税特別措置法29条の4（令和8年分・令和9年分）は、収入69万1千円以上220万円未満について
+//   別表第五に代わる金額を定める。別表第五だけを照合しても漏れに気づけない（判断ログ D-49）。
+//   そこで同条2項の各号を原文から読み取り、その年分に適用があるのに data に無い場合も不一致にする。
 
 import { readFileSync } from "node:fs";
 import { calc_kyuyo_shotoku } from "../src/calc/shotokuzei.js";
@@ -134,6 +138,71 @@ function extract_rows(besshi5) {
   return rows;
 }
 
+// ------------------------------------------------------------------ 措置法29条の4
+
+/** 「二百十九万千」のような漢数字を数にする */
+function kanji_number(s) {
+  const KETA = { 十: 10, 百: 100, 千: 1000 };
+  let gokei = 0, man = 0, n = 0;
+  for (const c of s) {
+    const d = "〇一二三四五六七八九".indexOf(c);
+    if (d >= 0) n = d;
+    else if (KETA[c]) { man += (n || 1) * KETA[c]; n = 0; }
+    else if (c === "万") { gokei += (man + n) * 10000; man = 0; n = 0; }
+    else throw new Error(`漢数字として読めません：${s}`);
+  }
+  return gokei + man + n;
+}
+
+/** その年に適用される29条の4第2項の各号を [{ijo, miman, hiku, shotoku}] で返す。適用が無ければ null */
+async function fetch_tokurei(nen) {
+  const LAW = "332AC0000000026";
+  const res = await fetch(`https://laws.e-gov.go.jp/api/2/law_revisions/${LAW}`);
+  if (!res.ok) throw new Error(`措置法のリビジョン一覧を取得できません（${res.status}）`);
+  // 施行日が同じ版が複数あるときは、所得税法側と同じく本文が取れる版まで順に見る
+  const kouho = (await res.json()).revisions
+    .filter((r) => r.amendment_enforcement_date <= `${nen}-12-31`)
+    .sort((a, b) => (a.amendment_enforcement_date < b.amendment_enforcement_date ? 1 : -1));
+  let rev = null;
+  let t = null;
+  for (const k of kouho) {
+    const r2 = await fetch(
+      `https://laws.e-gov.go.jp/api/2/law_data/${k.law_revision_id}?law_full_text_format=json&elm=Article_29_4`,
+    );
+    const body = await r2.text();
+    // 条そのものが無い版（改正前）は 400・code 400021 で返る。それ以外の失敗は「無い」とみなさず止める
+    if (!r2.ok && body.includes("400021")) return { rev: k.law_revision_id, gou: null };
+    if (r2.status === 404) continue; // 本文がまだ作られていない版
+    if (!r2.ok) throw new Error(`措置法29条の4を取得できません（${r2.status}）`);
+    rev = k;
+    t = text_of(JSON.parse(body).law_full_text).replace(/\s/g, "");
+    break;
+  }
+  if (!t) throw new Error("措置法の本文を取得できる版がありません");
+  // 条番号は使い回される（改正前の29条の4は別の規定）。見出しで見分ける
+  if (!t.includes("最低控除額等の特例")) return { rev: rev.law_revision_id, gou: null };
+  // ★特例の条があるのに年を読み取れないときは「適用なし」にせず止める（言い回しの変更で黙って通るのを防ぐ）
+  const nendo = t.match(/^.*?(令和[〇一二三四五六七八九十]+年(?:又は令和[〇一二三四五六七八九十]+年)*)において/);
+  if (!nendo) throw new Error("措置法29条の4の適用年を読み取れません。原文を確認してください");
+  const nen_list = [...nendo[1].matchAll(/令和([^年]+)年/g)].map((m) => 2018 + kanji_number(m[1]));
+  if (!nen_list.includes(nen)) return { rev: rev.law_revision_id, gou: null };
+  const NUM = "([〇一二三四五六七八九十百千万]+)";
+  const re = new RegExp(
+    `その年中の給与等の収入金額が${NUM}円以上${NUM}円未満である場合には、当該給与等に係る給与所得の金額は、` +
+      `(?:(ないものとする)|当該収入金額から${NUM}円を控除した残額とする|${NUM}円とする)`,
+    "g",
+  );
+  const gou = [...t.matchAll(re)].map((m) => ({
+    ijo: kanji_number(m[1]),
+    miman: kanji_number(m[2]),
+    shotoku: (x) => (m[3] ? 0 : m[4] ? x - kanji_number(m[4]) : kanji_number(m[5])),
+  }));
+  if (gou.length === 0 || gou.some((g, i) => i > 0 && gou[i - 1].miman !== g.ijo)) {
+    throw new Error("措置法29条の4第2項の各号を連続した区分として読み取れません");
+  }
+  return { rev: rev.law_revision_id, gou };
+}
+
 // ------------------------------------------------------------------ 照合
 
 async function verify(nen) {
@@ -157,6 +226,9 @@ async function verify(nen) {
 
   const rows = extract_rows(find_besshi5(root));
   const b5 = setting["給与所得控除"]["別表第五"];
+  // 別表第五そのものを見るため、措置法29条の4の特例を外した設定で照合する（特例は下の⑤で別に見る）
+  const honsoku = { ...setting["給与所得控除"] };
+  delete honsoku["最低控除額等の特例"];
 
   console.log(
     `\n=== ${nen}年分（${setting["適用年分表示"]}）` +
@@ -166,7 +238,7 @@ async function verify(nen) {
 
   const chigai = [];
   const check = (shunyu, kitai, doko) => {
-    const eta = calc_kyuyo_shotoku(shunyu, setting["給与所得控除"]).kingaku;
+    const eta = calc_kyuyo_shotoku(shunyu, honsoku).kingaku;
     if (eta !== kitai) chigai.push({ shunyu, kitai, eta, doko });
   };
 
@@ -205,8 +277,24 @@ async function verify(nen) {
     });
   }
 
+  // ⑤ 措置法29条の4第2項の各号（その年分に適用があるのに data に無ければ、ここで不一致になる）
+  const tokurei = await fetch_tokurei(nen);
+  const check_tokurei = (shunyu, kitai) => {
+    const eta = calc_kyuyo_shotoku(shunyu, setting["給与所得控除"]).kingaku;
+    if (eta !== kitai) chigai.push({ shunyu, kitai, eta, doko: "措置法29条の4第2項" });
+  };
+  for (const g of tokurei.gou ?? []) {
+    for (const x of [g.ijo, g.ijo + 1, g.miman - 1]) check_tokurei(x, g.shotoku(x));
+  }
+  if (!tokurei.gou && setting["給与所得控除"]["最低控除額等の特例"]) {
+    chigai.push({ shunyu: "-", kitai: "適用なし", eta: "あり", doko: "この年分に無い特例が data にある" });
+  }
+  console.log(
+    `    措置法29条の4 : ${tokurei.gou ? `${tokurei.gou.length}号を照合` : "この年分には適用なし"}（${tokurei.rev}）`,
+  );
+
   if (chigai.length === 0) {
-    console.log(`    → 全 ${rows.length * 3 + 4} 点が一致`);
+    console.log(`    → 全 ${rows.length * 3 + 4 + (tokurei.gou?.length ?? 0) * 3} 点が一致`);
     return true;
   }
   console.log(`    → ★不一致 ${chigai.length} 件（先頭10件）`);

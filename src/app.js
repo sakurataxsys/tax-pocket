@@ -19,9 +19,9 @@ import {
 } from "./data.js";
 import { APP_VERSION, KOUSHIN_ICHIRAN } from "./version.js";
 import { calc_taishokukin } from "./calc/taishokukin.js";
-import { calc_furusato } from "./calc/furusato.js";
+import { build_fuyo_shinzoku, calc_furusato } from "./calc/furusato.js";
 import { calc_sozokuzei, zoyo_kasan_kikan, SOZOKUNIN_MAX } from "./calc/sozokuzei.js";
-import { pick_version } from "./calc/version_pick.js";
+import { kitei_nen, pick_version } from "./calc/version_pick.js";
 import { calc_genka_shokyaku } from "./calc/genka_shokyaku.js";
 import { calc_inshizei, pick_bunsho, nyuryoku_setting } from "./calc/inshizei.js";
 import {
@@ -261,7 +261,10 @@ async function render_taishokukin() {
     nen_options.push({ value: y, label: format_nenbun(y) });
   }
 
-  const in_nen = select_input(nen_options, shuroku["最大"]);
+  const in_nen = select_input(
+    nen_options,
+    kitei_nen(nen_options.map((o) => o.value), new Date().getFullYear()),
+  );
   const in_shunyu = money_input({ placeholder: "0" });
   const in_years = number_input({ min: 0, max: 80, placeholder: "0" });
   const in_months = number_input({ min: 0, max: 11, placeholder: "0" });
@@ -1832,50 +1835,6 @@ function read_ninzu(el) {
   return Math.min(Math.max(n, 0), FUYO_NINZU_MAX);
 }
 
-/**
- * 扶養親族の配列（calc_shotokuzei_engine の jinteki.fuyo_shinzoku）を、
- * 人数欄・所得のある特定親族欄・家族の障害者の人数欄から組み立てる。
- *
- * ★家族の障害者は新しいレコードを足さず、まだ障害者が付いていない要素に
- *   先頭から「同居特別」→「特別」→「一般」の順で属性を付ける（二重計上の防止）。
- *   人数が扶養親族の人数を超えた分は無視し、その旨を warn で返す。
- */
-function build_fuyo_shinzoku(v) {
-  const list = [];
-  for (let i = 0; i < v.miman16; i++) list.push({ nenrei: 10, gokei_shotoku: 0, shogaisha: null });
-  for (let i = 0; i < v.ippan; i++) list.push({ nenrei: 17, gokei_shotoku: 0, shogaisha: null });
-  for (let i = 0; i < v.tokutei; i++) list.push({ nenrei: 20, gokei_shotoku: 0, shogaisha: null });
-  for (let i = 0; i < v.rojin; i++) {
-    list.push({ nenrei: 75, gokei_shotoku: 0, shogaisha: null, dokyo_rokei_sonzoku: false });
-  }
-  for (let i = 0; i < v.dokyo_rojin; i++) {
-    list.push({ nenrei: 75, gokei_shotoku: 0, shogaisha: null, dokyo_rokei_sonzoku: true });
-  }
-  for (const g of v.tokutei_shotoku_list) {
-    if (g > 0) list.push({ nenrei: 20, gokei_shotoku: g, shogaisha: null });
-  }
-
-  let nokori_dokyo = v.shogai_dokyo_tokubetsu;
-  let nokori_tokubetsu = v.shogai_tokubetsu;
-  let nokori_ippan = v.shogai_ippan;
-  for (const f of list) {
-    if (f.shogaisha) continue;
-    if (nokori_dokyo > 0) {
-      f.shogaisha = "tokubetsu";
-      f.dokyo_tokubetsu = true;
-      nokori_dokyo--;
-    } else if (nokori_tokubetsu > 0) {
-      f.shogaisha = "tokubetsu";
-      nokori_tokubetsu--;
-    } else if (nokori_ippan > 0) {
-      f.shogaisha = "ippan";
-      nokori_ippan--;
-    }
-  }
-
-  return { list, warn: nokori_dokyo > 0 || nokori_tokubetsu > 0 || nokori_ippan > 0 };
-}
-
 async function render_furusato() {
   back_link.hidden = false;
   root.replaceChildren(message_box("読み込んでいます…"));
@@ -1894,7 +1853,7 @@ async function render_furusato() {
   }
 
   const nen_options = furusato_nen_options(tables.furusato["版"]);
-  const default_nen = nen_options[0];
+  const default_nen = kitei_nen(nen_options, new Date().getFullYear());
   // 分離課税の区分（5つ）は、既定の年分の版から取り出す。年ごとに区分の構成が変わることは
   // 想定していない（bunri_kazei.json は「令和7年分以降」の単一版）。
   const bv = pick_version(tables.bunri_kazei["版"], default_nen);
@@ -1928,7 +1887,8 @@ async function render_furusato() {
   const in_haigusha_shotoku = money_input({ placeholder: "0" });
   const in_haigusha_nenrei = number_input({ min: 0, max: 120, placeholder: "0" });
   const in_16miman = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
-  const in_ippan = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
+  const in_ippan_16_18 = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
+  const in_ippan_23_69 = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
   const in_tokutei = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
   const in_rojin = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
   const in_dokyo_rojin = number_input({ min: 0, max: FUYO_NINZU_MAX, value: 0 });
@@ -2085,8 +2045,9 @@ async function render_furusato() {
     field("配偶者", in_haigusha_umu),
     haigusha_wrap,
     field("扶養親族の人数　16歳未満（人）", in_16miman, "扶養控除はありませんが、給与収入850万円超のときの所得金額調整控除に影響します"),
-    field("扶養親族の人数　一般（16〜18歳・23歳以上、人）", in_ippan),
+    field("扶養親族の人数　一般（16〜18歳、人）", in_ippan_16_18),
     field("扶養親族の人数　特定（19〜22歳、人）", in_tokutei),
+    field("扶養親族の人数　一般（23〜69歳、人）", in_ippan_23_69),
     field("扶養親族の人数　老人（70歳以上、人）", in_rojin),
     field("扶養親族の人数　同居老親等（70歳以上、人）", in_dokyo_rojin),
     details,
@@ -2104,18 +2065,6 @@ async function render_furusato() {
 
     const num = (el) => Number(String(el.value).replace(/[^0-9]/g, "") || 0);
 
-    const { list: fuyo_shinzoku, warn: shogai_warn } = build_fuyo_shinzoku({
-      miman16: read_ninzu(in_16miman),
-      ippan: read_ninzu(in_ippan),
-      tokutei: read_ninzu(in_tokutei),
-      rojin: read_ninzu(in_rojin),
-      dokyo_rojin: read_ninzu(in_dokyo_rojin),
-      tokutei_shotoku_list: [num(in_tokutei_shotoku1), num(in_tokutei_shotoku2)],
-      shogai_ippan: read_ninzu(in_shogai_ippan),
-      shogai_tokubetsu: read_ninzu(in_shogai_tokubetsu),
-      shogai_dokyo_tokubetsu: read_ninzu(in_shogai_dokyo),
-    });
-
     const haigusha =
       in_haigusha_umu.value === "ari"
         ? {
@@ -2125,6 +2074,23 @@ async function render_furusato() {
             dokyo_tokubetsu: false,
           }
         : null;
+
+    const { list: fuyo_shinzoku, warn: shogai_warn } = build_fuyo_shinzoku(
+      {
+        miman16: read_ninzu(in_16miman),
+        ippan_16_18: read_ninzu(in_ippan_16_18),
+        ippan_23_69: read_ninzu(in_ippan_23_69),
+        tokutei: read_ninzu(in_tokutei),
+        rojin: read_ninzu(in_rojin),
+        dokyo_rojin: read_ninzu(in_dokyo_rojin),
+        tokutei_shotoku_list: [num(in_tokutei_shotoku1), num(in_tokutei_shotoku2)],
+        shogai_ippan: read_ninzu(in_shogai_ippan),
+        shogai_tokubetsu: read_ninzu(in_shogai_tokubetsu),
+        shogai_dokyo_tokubetsu: read_ninzu(in_shogai_dokyo),
+        haigusha,
+      },
+      pick_version(tables.shotokuzei["版"], Number(in_nen.value))["人的控除"],
+    );
 
     const bunri = bunri_els
       .map((b) => ({
@@ -2178,7 +2144,7 @@ async function render_furusato() {
       const blocks = render_furusato_result(r, in_houshiki.value, tables);
       if (shogai_warn) {
         blocks.unshift(
-          warn_line("障害者の人数が扶養親族の人数を超えています。超えた分は計算に入れていません。"),
+          warn_line("障害者の人数が、対象になる扶養親族・配偶者の人数を超えています。超えた分は計算に入れていません。"),
         );
       }
       return blocks;
@@ -2194,7 +2160,8 @@ async function render_furusato() {
     in_haigusha_shotoku,
     in_haigusha_nenrei,
     in_16miman,
-    in_ippan,
+    in_ippan_16_18,
+    in_ippan_23_69,
     in_tokutei,
     in_rojin,
     in_dokyo_rojin,

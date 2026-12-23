@@ -24,9 +24,11 @@ import {
   calc_jinteki_kojo_sagaku_37_1_i,
   calc_jinteki_kojo_sa_chosei_gaku,
   calc_chosei_kojo,
+  calc_seimei_hokenryo_kojo,
+  has_miman23_fuyo,
   calc_shotokuzei_engine,
 } from "../src/calc/shotokuzei.js";
-import { pick_version } from "../src/calc/version_pick.js";
+import { kitei_nen, pick_version } from "../src/calc/version_pick.js";
 
 const tables = {
   shotokuzei: JSON.parse(
@@ -291,7 +293,9 @@ describe("② 境界値", () => {
     //   floor(収入/4,000)×4,000 で下限を取ると、この区間だけ2,000円低い下限を拾い、
     //   給与所得を2,000円少なく返す。原文の別表第五から導いた期待値を直接置く。
     describe("令和8年分の別表第五は刻みの開始が4,000円の倍数ではない（所法28条4項・別表第五）", () => {
-      const b8 = pick_version(tables.shotokuzei["版"], NEN_R8)["給与所得控除"];
+      // 220万円未満は措置法29条の4が別表第五を上書きするので、特例を外して別表第五そのものを見る
+      const b8 = { ...pick_version(tables.shotokuzei["版"], NEN_R8)["給与所得控除"] };
+      delete b8["最低控除額等の特例"];
       const k = (shunyu) => calc_kyuyo_shotoku(shunyu, b8).kingaku;
 
       test("2,025,999円までは「収入から定額を引く区間」（収入−69万円）", () => {
@@ -349,7 +353,7 @@ describe("② 境界値", () => {
         0,
         jinteki,
         sv["所得金額調整控除"],
-        sv["人的控除"]["年齢区分"],
+        sv["人的控除"],
       ).ko1;
     }
 
@@ -653,8 +657,8 @@ describe("③ 改正前後の分岐", () => {
     // 収入200万円：令和7年分は190万円超の帯に入るので
     //   控除＝65万＋(200万−190万)×30%＝68万 → 所得132万（下限200万は4,000円の倍数）
     assert.equal(k(NEN_R7, 2000000), 1320000);
-    // 令和8年分 200万は「収入から定額を引く区間」（69.1万〜202.6万）→ 200万−69万＝131万
-    assert.equal(k(NEN_R8, 2000000), 1310000);
+    // 令和8年分 200万は措置法29条の4第2項2号（74.1万〜219.1万）→ 200万−74万＝126万
+    assert.equal(k(NEN_R8, 2000000), 1260000);
     // 収入500万円：控除＝116万＋(500万−360万)×20%＝144万（両年分とも同じ算式）
     assert.equal(k(NEN_R7, 5000000), 5000000 - 1440000);
     assert.equal(k(NEN_R8, 5000000), 5000000 - 1440000);
@@ -846,6 +850,147 @@ describe("⑤ レビュー由来の回帰テスト", () => {
     assert.equal(with_kojo_zero.shotokuzei.kiso_kojo_tokurei_tekiyo, false);
     // 課税標準0円の分離課税自体はエンジンとして計算可能（ok:trueのまま）
     assert.equal(with_kojo_zero.ok, true);
+  });
+});
+
+// ------------------------------------------------ 令和8年分の年分限定の特例（v27）
+
+describe("給与所得控除の最低控除額等の特例（措法29条の4。令和8年分・令和9年分）", () => {
+  const b8 = pick_version(tables.shotokuzei["版"], NEN_R8)["給与所得控除"];
+  const k = (shunyu) => calc_kyuyo_shotoku(shunyu, b8).kingaku;
+
+  test("2項各号の境界どおりの給与所得になる", () => {
+    // 1号 691,000以上741,000未満＝ない／2号 741,000以上2,191,000未満＝収入−740,000／
+    // 3号 〜2,193,000未満＝1,451,000／4号 〜2,196,000未満＝1,453,000／5号 〜2,200,000未満＝1,456,000
+    const kitai = [
+      [690999, 0], [691000, 0], [740999, 0],
+      [741000, 1000], [1500000, 760000], [2026000, 1286000], [2190999, 1450999],
+      [2191000, 1451000], [2192999, 1451000],
+      [2193000, 1453000], [2195999, 1453000],
+      [2196000, 1456000], [2199999, 1456000],
+    ];
+    for (const [shunyu, shotoku] of kitai) assert.equal(k(shunyu), shotoku, `収入${shunyu}円`);
+  });
+
+  test("220万円からは別表第五に戻る（8万＋220万×30%＝74万で、特例とつながる）", () => {
+    assert.equal(k(2200000), 2200000 - 740000);
+    assert.equal(k(2204000), 2204000 - (80000 + 661200));
+  });
+
+  test("令和7年分には無い（収入150万円−65万円＝85万円）", () => {
+    assert.equal(calc_kyuyo_shotoku(1500000, sv["給与所得控除"]).kingaku, 850000);
+  });
+
+  test("住民税の所得にも同じ額が使われる（地方税法32条2項の計算の例）", () => {
+    const r = calc_shotokuzei_engine(input({ nen: NEN_R8, kyuyo_shunyu: 2000000 }), tables);
+    assert.equal(r.ok, true);
+    assert.equal(r.gokei_shotoku_kingaku, 1260000);
+    assert.equal(r.gokei_shotoku_kingaku_juminzei, 1260000);
+    // 住民税の課税所得 126万−43万＝83万 → 所得割10%＝83,000 − 調整控除（5万×5%＝2,500）＝80,500
+    assert.equal(r.juminzei.shotokuwari.gokei, 80500);
+  });
+});
+
+describe("「23歳未満の扶養親族」の判定（措法41条の3の11・41条の15の5、所法2条1項34号）", () => {
+  const f = (nenrei, gokei_shotoku = 0, shogaisha = null) => ({ nenrei, gokei_shotoku, shogaisha });
+  const jinteki_r8 = pick_version(tables.shotokuzei["版"], NEN_R8)["人的控除"];
+  const chosei_r8 = pick_version(tables.shotokuzei["版"], NEN_R8)["所得金額調整控除"];
+  const has = (list) => has_miman23_fuyo(jinteki_base({ fuyo_shinzoku: list }), jinteki_r8);
+  // 給与950万円：(950万−850万)×10%＝10万円
+  const ko1 = (over) =>
+    calc_shotoku_kingaku_chosei_kojo(9500000, 7550000, 0, jinteki_base(over), chosei_r8, jinteki_r8).ko1;
+
+  test("年齢は22歳まで、23歳は含まない。16歳未満も含む", () => {
+    assert.equal(has([f(10)]), true);
+    assert.equal(has([f(22)]), true);
+    assert.equal(has([f(23)]), false);
+    assert.equal(has([]), false);
+  });
+
+  test("合計所得62万円を超える者は扶養親族ではない（特定親族は数えない）", () => {
+    assert.equal(has([f(20, 620000)]), true);
+    assert.equal(has([f(20, 620001)]), false);
+  });
+
+  test("所得金額調整控除：23歳以上だけ・特定親族だけなら付かない", () => {
+    assert.equal(ko1({ fuyo_shinzoku: [f(17)] }), 100000);
+    assert.equal(ko1({ fuyo_shinzoku: [f(40)] }), 0);
+    assert.equal(ko1({ fuyo_shinzoku: [f(20, 1000000)] }), 0);
+  });
+
+  test("所得金額調整控除：特別障害者も、扶養親族・同一生計配偶者でなければ付かない", () => {
+    assert.equal(ko1({ fuyo_shinzoku: [f(40, 0, "tokubetsu")] }), 100000);
+    assert.equal(ko1({ fuyo_shinzoku: [f(20, 1000000, "tokubetsu")] }), 0);
+    const h = (gokei_shotoku) => ({ nenrei: 40, gokei_shotoku, shogaisha: "tokubetsu" });
+    assert.equal(ko1({ haigusha: h(620000) }), 100000);
+    assert.equal(ko1({ haigusha: h(620001) }), 0);
+  });
+});
+
+describe("生命保険料控除の特例（措法41条の15の5。23歳未満の扶養親族・令和8年分と令和9年分）", () => {
+  const s8 = pick_version(tables.shotokuzei["版"], NEN_R8)["物的控除"]["生命保険料控除"];
+  const j8 = pick_version(tables.juminzei["版"], NEN_R8)["所得控除"]["生命保険料控除"];
+  const kojo = (shiharai, ari = true, setting = s8) => calc_seimei_hokenryo_kojo(shiharai, setting, ari);
+
+  test("一般の新生命保険料は3万・6万・12万円で区切り、上限6万円", () => {
+    // イ 3万以下＝全額／ロ 6万以下＝3万＋超過1/2／ハ 12万以下＝4.5万＋超過1/4／ニ ＝6万
+    const kitai = [
+      [30000, 30000], [40000, 35000], [60000, 45000], [80000, 50000], [110000, 57500], [120000, 60000], [120001, 60000],
+    ];
+    for (const [shiharai, k] of kitai) assert.equal(kojo({ shin_seimei: shiharai }), k, `支払${shiharai}円`);
+  });
+
+  test("23歳未満の扶養親族がいなければ従来の表（上限4万円）", () => {
+    assert.equal(kojo({ shin_seimei: 120000 }, false), 40000);
+    assert.equal(kojo({ shin_seimei: 30000 }, false), 25000);
+  });
+
+  test("個人年金・介護医療は特例の対象外（読替えは所法76条1項1号・3号だけ）", () => {
+    assert.equal(kojo({ shin_nenkin: 120000 }), 40000);
+    assert.equal(kojo({ kaigo_iryo: 120000 }), 40000);
+    assert.equal(kojo({ shin_nenkin: 80000, kyu_nenkin: 100000 }), 40000);
+  });
+
+  test("一般の新旧両方は上限6万円（3号の読替え）。旧だけなら5万円のまま", () => {
+    assert.equal(kojo({ shin_seimei: 120000, kyu_seimei: 100000 }), 60000);
+    assert.equal(kojo({ shin_seimei: 20000, kyu_seimei: 50000 }), 57500); // 2万＋3万7,500
+    assert.equal(kojo({ kyu_seimei: 120000 }), 50000);
+  });
+
+  test("3区分の合計は12万円のまま（所法76条4項は読み替えない）", () => {
+    assert.equal(kojo({ shin_seimei: 120000, shin_nenkin: 80000, kaigo_iryo: 80000 }), 120000);
+  });
+
+  test("住民税には無い。令和7年分にも無い", () => {
+    assert.equal(kojo({ shin_seimei: 120000 }, true, j8), 28000);
+    assert.equal(kojo({ shin_seimei: 120000 }, true, sv["物的控除"]["生命保険料控除"]), 40000);
+  });
+
+  test("エンジンを通すと、所得税の控除合計だけが2万円増える", () => {
+    const e = (nenrei) =>
+      calc_shotokuzei_engine(
+        input({
+          nen: NEN_R8,
+          kyuyo_shunyu: 6000000,
+          jinteki: jinteki_base({
+            fuyo_shinzoku: [{ nenrei, gokei_shotoku: 0, shogaisha: null, dokyo_tokubetsu: false }],
+          }),
+          butsuteki: { ...input().butsuteki, seimei_hokenryo: { shin_seimei: 120000 } },
+        }),
+        tables,
+      );
+    // 17歳と40歳はどちらも一般の扶養控除38万円（住民税33万円）なので、差は特例だけ
+    assert.equal(e(17).shotokuzei.shotoku_kojo_gokei - e(40).shotokuzei.shotoku_kojo_gokei, 20000);
+    assert.equal(e(17).juminzei.shotoku_kojo_gokei, e(40).juminzei.shotoku_kojo_gokei);
+  });
+});
+
+describe("画面を開いたときの年分（今日の年。収録範囲で頭打ち）", () => {
+  test("収録にある年はその年、無ければ近い端に寄せる", () => {
+    assert.equal(kitei_nen([2027, 2026, 2025], 2026), 2026);
+    assert.equal(kitei_nen([2027, 2026, 2025], 2027), 2027);
+    assert.equal(kitei_nen([2026, 2025], 2027), 2026);
+    assert.equal(kitei_nen([2026, 2025], 2020), 2025);
   });
 });
 

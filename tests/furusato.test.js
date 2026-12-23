@@ -14,7 +14,12 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { calc_furusato, pick_wariai, calc_joge_a } from "../src/calc/furusato.js";
+import {
+  build_fuyo_shinzoku,
+  calc_furusato,
+  pick_wariai,
+  calc_joge_a,
+} from "../src/calc/furusato.js";
 import { pick_version } from "../src/calc/version_pick.js";
 import { fuka_zeiritsu } from "../src/calc/fuka_zeiritsu.js";
 
@@ -71,6 +76,95 @@ function input(over = {}) {
     ...over,
   };
 }
+
+// ------------------------------------------------ 令和8年分の特例と扶養親族の組み立て（v27）
+
+/** 画面の人数欄の値（すべて0）。必要な項目だけ上書きする */
+function ninzu(over = {}) {
+  return {
+    miman16: 0, ippan_16_18: 0, ippan_23_69: 0, tokutei: 0, rojin: 0, dokyo_rojin: 0,
+    tokutei_shotoku_list: [], shogai_ippan: 0, shogai_tokubetsu: 0, shogai_dokyo_tokubetsu: 0,
+    ...over,
+  };
+}
+
+const JINTEKI_R8 = pick_version(tables.shotokuzei["版"], NEN_R8)["人的控除"];
+
+describe("家族の障害者の割り当て（所法79条・2条1項33号・34号）", () => {
+  const haigusha = (gokei_shotoku) => ({
+    nenrei: 45, gokei_shotoku, shogaisha: null, dokyo_tokubetsu: false,
+  });
+  const kumitate = (n, h = null) => build_fuyo_shinzoku({ ...ninzu(n), haigusha: h }, JINTEKI_R8);
+
+  test("扶養親族がいなければ、同一生計配偶者（所得62万円以下）に割り当てる", () => {
+    const h = haigusha(620000);
+    assert.equal(kumitate({ shogai_tokubetsu: 1 }, h).warn, false);
+    assert.equal(h.shogaisha, "tokubetsu");
+    assert.equal(h.dokyo_tokubetsu, false);
+    const d = haigusha(0);
+    kumitate({ shogai_dokyo_tokubetsu: 1 }, d);
+    assert.equal(d.dokyo_tokubetsu, true);
+  });
+
+  test("所得62万円を超える配偶者・特定親族には割り当てず、警告する", () => {
+    const h = haigusha(620001);
+    assert.equal(kumitate({ shogai_tokubetsu: 1 }, h).warn, true);
+    assert.equal(h.shogaisha, null);
+    const r = kumitate({ shogai_ippan: 1, tokutei_shotoku_list: [1000000] });
+    assert.equal(r.warn, true);
+    assert.equal(r.list[0].shogaisha, null);
+  });
+
+  test("配偶者だけが特別障害者・給与1,000万円：所得金額調整控除と障害者控除40万円が付く", () => {
+    const h = haigusha(0);
+    const { list } = kumitate({ shogai_tokubetsu: 1 }, h);
+    const r = calc_furusato(
+      input({ kyuyo_shunyu: 10000000, jinteki: { ...input().jinteki, haigusha: h, fuyo_shinzoku: list } }),
+      tables,
+    );
+    // 給与所得805万−15万＝790万。所得税の控除＝基礎62万＋配偶者38万＋特別障害者40万＝140万
+    assert.equal(r.engine.gokei_shotoku_kingaku, 7900000);
+    assert.equal(r.engine.shotokuzei.shotoku_kojo_gokei, 1400000);
+    // 住民税の控除＝43万＋33万＋30万＝106万 → 課税684万。所得割684,000−調整控除2,500＝681,500
+    //   割合：684万−人的控除差（5万＋5万＋10万＝20万）＝664万 → 69.58%
+    //   681,500×20%÷69.58%＋2,000＝197,889円 → 197,000円
+    assert.equal(r.seishiki.gendo_gaku, 197000);
+  });
+});
+
+describe("令和8年分の限度額（v27 で直した誤り）", () => {
+  const gendo = (kyuyo_shunyu, n = {}) => {
+    const { list } = build_fuyo_shinzoku(ninzu(n), JINTEKI_R8);
+    const r = calc_furusato(
+      input({ kyuyo_shunyu, jinteki: { ...input().jinteki, fuyo_shinzoku: list } }),
+      tables,
+    );
+    assert.equal(r.ok, true, r.riyu);
+    return r;
+  };
+
+  test("給与200万円の限度額は2万円（措法29条の4の74万円控除）", () => {
+    // 給与所得126万 → 住民税の課税所得83万 → 所得割80,500円
+    // 80,500×20%÷84.895%＋2,000＝20,964円 → 千円未満切捨て 20,000円
+    assert.equal(gendo(2000000).seishiki.gendo_gaku, 20000);
+  });
+
+  test("23〜69歳の扶養親族だけなら、所得金額調整控除は付かない", () => {
+    // 給与1,000万円：給与所得805万円。16〜18歳がいれば15万円を引いて790万円
+    assert.equal(gendo(10000000, { ippan_23_69: 1 }).engine.gokei_shotoku_kingaku, 8050000);
+    assert.equal(gendo(10000000, { ippan_16_18: 1 }).engine.gokei_shotoku_kingaku, 7900000);
+  });
+
+  test("16〜18歳と23〜69歳は、どちらも一般の扶養控除（所得税38万・住民税33万）", () => {
+    const a = gendo(6000000, { ippan_16_18: 1 });
+    const b = gendo(6000000, { ippan_23_69: 1 });
+    assert.equal(a.seishiki.gendo_gaku, b.seishiki.gendo_gaku);
+    assert.equal(a.engine.shotokuzei.shotoku_kojo_gokei, b.engine.shotokuzei.shotoku_kojo_gokei);
+    const c = gendo(6000000);
+    assert.equal(a.engine.shotokuzei.shotoku_kojo_gokei - c.engine.shotokuzei.shotoku_kojo_gokei, 380000);
+    assert.equal(b.engine.juminzei.shotoku_kojo_gokei - c.engine.juminzei.shotoku_kojo_gokei, 330000);
+  });
+});
 
 // ------------------------------------------------ ① 割合の選び方（条文の号）
 

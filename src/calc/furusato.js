@@ -280,3 +280,60 @@ export function calc_furusato(input, tables) {
     chui,
   };
 }
+
+/**
+ * 扶養親族の配列（calc_shotokuzei_engine の jinteki.fuyo_shinzoku）を、
+ * 人数欄・所得のある特定親族欄・家族の障害者の人数欄から組み立てる。
+ *
+ * ★家族の障害者は新しいレコードを足さず、まだ障害者が付いていない要素に
+ *   先頭から「同居特別」→「特別」→「一般」の順で属性を付ける（二重計上の防止）。
+ *   割り当て先は扶養親族、足りなければ配偶者（v.haigusha。その場で属性を書き換える）。
+ *   障害者控除の対象は扶養親族と同一生計配偶者だけ（所法79条2項・3項）なので、
+ *   合計所得要件を超える特定親族・配偶者には付けない。
+ *   割り当てきれない分は無視し、その旨を warn で返す。
+ *
+ * ★16〜18歳と23〜69歳は扶養控除の額が同じでも分ける。23歳未満かどうかで所得金額調整控除と
+ *   生命保険料控除の特例が変わるため（v26 までは1つの欄で、23歳以上も17歳として計算していた）。
+ */
+export function build_fuyo_shinzoku(v, jinteki_setting) {
+  const list = [];
+  for (let i = 0; i < v.miman16; i++) list.push({ nenrei: 10, gokei_shotoku: 0, shogaisha: null });
+  for (let i = 0; i < v.ippan_16_18; i++) list.push({ nenrei: 17, gokei_shotoku: 0, shogaisha: null });
+  for (let i = 0; i < v.ippan_23_69; i++) list.push({ nenrei: 40, gokei_shotoku: 0, shogaisha: null });
+  for (let i = 0; i < v.tokutei; i++) list.push({ nenrei: 20, gokei_shotoku: 0, shogaisha: null });
+  for (let i = 0; i < v.rojin; i++) {
+    list.push({ nenrei: 75, gokei_shotoku: 0, shogaisha: null, dokyo_rokei_sonzoku: false });
+  }
+  for (let i = 0; i < v.dokyo_rojin; i++) {
+    list.push({ nenrei: 75, gokei_shotoku: 0, shogaisha: null, dokyo_rokei_sonzoku: true });
+  }
+  for (const g of v.tokutei_shotoku_list) {
+    if (g > 0) list.push({ nenrei: 20, gokei_shotoku: g, shogaisha: null });
+  }
+
+  let nokori_dokyo = v.shogai_dokyo_tokubetsu;
+  let nokori_tokubetsu = v.shogai_tokubetsu;
+  let nokori_ippan = v.shogai_ippan;
+  const taisho = list.filter(
+    (f) => f.gokei_shotoku <= jinteki_setting["扶養親族の合計所得要件"],
+  );
+  if (v.haigusha && v.haigusha.gokei_shotoku <= jinteki_setting["同一生計配偶者の合計所得要件"]) {
+    taisho.push(v.haigusha);
+  }
+  for (const f of taisho) {
+    if (f.shogaisha) continue;
+    if (nokori_dokyo > 0) {
+      f.shogaisha = "tokubetsu";
+      f.dokyo_tokubetsu = true;
+      nokori_dokyo--;
+    } else if (nokori_tokubetsu > 0) {
+      f.shogaisha = "tokubetsu";
+      nokori_tokubetsu--;
+    } else if (nokori_ippan > 0) {
+      f.shogaisha = "ippan";
+      nokori_ippan--;
+    }
+  }
+
+  return { list, warn: nokori_dokyo > 0 || nokori_tokubetsu > 0 || nokori_ippan > 0 };
+}
