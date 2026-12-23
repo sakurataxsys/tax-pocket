@@ -94,6 +94,8 @@ export function calc_inshizei(input, tables) {
   const bunsho = pick_bunsho(inshizei, input.key);
   if (!bunsho) return { ok: false, riyu: "文書の種類を選んでください。" };
 
+  if (!input.sakusei_bi) return { ok: false, riyu: "文書を作成した年月日を入力してください。" };
+
   // 収録範囲より前は計算しない。当時は軽減税率表も第17号の非課税枠も違うため、
   // 黙って現行の本則を出すと、もっともらしい誤った税額になる。
   if (input.sakusei_bi < inshizei["収録開始日"]) {

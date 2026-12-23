@@ -271,14 +271,15 @@ describe("境界値（所令322条の控除）", () => {
 
 describe("版の分岐", () => {
   test("収録開始日より前の支払は計算しない", () => {
-    const r = calc_hoshu_gensen(input({ shiharai_bi: "2012-12-31" }), tables);
+    const r = calc_hoshu_gensen(input({ shiharai_bi: "2014-12-31" }), tables);
     assert.equal(r.ok, false);
-    assert.match(r.riyu, /平成25年1月1日/);
+    assert.match(r.riyu, /平成27年1月1日/);
   });
 
   test("収録開始日ちょうどは扱う", () => {
-    const r = calc_hoshu_gensen(input({ shiharai_bi: "2013-01-01" }), tables);
+    const r = calc_hoshu_gensen(input({ shiharai_bi: "2015-01-01" }), tables);
     assert.equal(r.ok, true);
+    assert.ok(r.zeigaku > 0, "収録開始日なのに税率表が無い");
   });
 
   test("適用終了日を過ぎた支払日では、版が見つからず null を返す", () => {
@@ -535,5 +536,27 @@ describe("画面に渡す付随情報", () => {
     assert.deepEqual([...gou].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8]);
     assert.ok(genko_ban["区分"].some((k) => k["種別"] === "給与等"));
     assert.ok(genko_ban["区分"].some((k) => k["種別"] === "該当なし"));
+  });
+});
+
+describe("v29 で直した判定", () => {
+  test("★6号は、ホステス・コンパニオン等を派遣する事業者が支払うときも必要（措法41条の20）", () => {
+    const bar = hoshu_gensen["判定"]["バー等の経営者"];
+    for (const key of ["質問", "未回答の案内", "経営者以外の説明"]) assert.match(bar[key], /派遣する事業者/, key);
+    const k6 = hoshu_gensen["版"][0]["区分"].find((k) => k.key === "6");
+    assert.match(k6["例示"], /派遣/);
+    assert.match(k6["根拠"], /措法41条の20/);
+    for (const shiharaisha of ["kojin-igai", "kyuyo-nashi"]) {
+      const r = calc_hoshu_gensen(input({ kubun_key: "6", bar_keieisha: true, shiharaisha }), tables);
+      assert.equal(r.hantei, "必要");
+    }
+  });
+
+  test("★個人が初めて人を雇うときも給与の源泉徴収は必要。家事使用人だけの例外は理由に添える（所法184条・200条）", () => {
+    const key = hoshu_gensen["版"][0]["区分"].find((k) => k["種別"] === "給与等").key;
+    const f = (shiharaisha) => calc_hoshu_gensen(input({ kubun_key: key, shiharaisha }), tables);
+    for (const s of ["kyuyo-nashi", "kyuyo-ari", "kojin-igai"]) assert.equal(f(s).hantei, "必要", s);
+    assert.match(f("kyuyo-nashi").hantei_riyu, /家事使用人/);
+    assert.doesNotMatch(f("kyuyo-ari").hantei_riyu, /家事使用人/);
   });
 });

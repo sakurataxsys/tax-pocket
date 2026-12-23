@@ -218,10 +218,16 @@ export function judge_hitsuyo(input, hoshu_gensen, version) {
   }
 
   if (kubun["種別"] === "給与等") {
+    // 常時2人以下の家事使用人だけに給与等を払う個人は要らない（所法184条・200条）が、
+    // 「給与を支払っていない」個人が初めて人を雇ったときは要る。見出しは必要のまま、例外を理由に添える
+    const kaji =
+      hantei_setting["支払者"].find((s) => s.key === input.shiharaisha)?.["結論"] === "6号以外は不要"
+        ? "支払先が常時2人以下の家事使用人だけの場合に限り、源泉徴収を要しません（所法184条・200条）。"
+        : "";
     // ★「不要」ではない。204条の対象ではないというだけで、給与としての源泉徴収は要る
     return {
       hantei: HANTEI.必要,
-      riyu: kubun["計算しない理由"],
+      riyu: kubun["計算しない理由"] + kaji,
       konkyo: kubun["根拠"],
       kubun,
     };
@@ -297,8 +303,7 @@ export function calc_hoshu_gensen(input, tables) {
     return {
       ok: false,
       riyu:
-        "平成25年1月1日より前の支払は、この画面では扱いません。" +
-        "当時は復興特別所得税がなく、税率が異なります。",
+        "平成27年1月1日より前の支払は、この画面では扱いません（税率表を収録していません）。",
     };
   }
 

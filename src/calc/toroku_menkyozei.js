@@ -62,6 +62,9 @@ export function judge_keigen(keigen_setting, hyo, input) {
   if (!hantei_bi) {
     return { teigi, tekiyo: false, riyu: "判定に使う日が入力されていません。" };
   }
+  if (keigen_setting["期間の判定日"] === "新築・取得の日" && hantei_bi > input.toki_bi) {
+    return { teigi, tekiyo: false, riyu: "新築・取得した日が、登記を受ける日より後になっています。" };
+  }
   if (hantei_bi < teigi["適用開始日"]) {
     return { teigi, tekiyo: false, hantei_bi, kikan_gai: "前" };
   }
@@ -69,6 +72,28 @@ export function judge_keigen(keigen_setting, hyo, input) {
     return { teigi, tekiyo: false, hantei_bi, kikan_gai: "後" };
   }
   return { teigi, tekiyo: true, hantei_bi };
+}
+
+/**
+ * 軽減を選んでいないとき、選べば下がる軽減の一覧と、そのときの税額を返す。
+ * ★既定は本則。選び忘れると黙って高い額が出るので、画面で知らせるために使う。
+ */
+export function erabeba_sagaru_keigen(input, tables) {
+  if (input.keigen_key) return [];
+  const honsoku = calc_toroku_menkyozei(input, tables);
+  if (!honsoku.ok) return [];
+  return keigen_for_leaf(tables.toroku_menkyozei, input.path)
+    .map((k) => {
+      // 期限の後に登記しても、取得が期限内で1年以内なら対象になる。取得日を期限の日に寄せて試す
+      const owari = tables.toroku_menkyozei_hyo["軽減"][k["キー"]]["適用終了日"];
+      const shutoku_bi = input.toki_bi > owari ? owari : input.toki_bi;
+      return {
+        軽減: k,
+        結果: calc_toroku_menkyozei({ ...input, keigen_key: k["キー"], shutoku_bi }, tables),
+      };
+    })
+    .filter(({ 結果 }) => 結果.ok && 結果["適用"] === "軽減" && 結果["税額"] < honsoku["税額"])
+    .map(({ 軽減, 結果 }) => ({ 文言: 軽減["選択肢の文言"], 税額: 結果["税額"] }));
 }
 
 /** "2024-03-31" の1年後 "2025-03-31" を返す（末日の繰上げはしない。境界の警告にしか使わない） */
@@ -138,6 +163,8 @@ export function calc_toroku_menkyozei(input, tables) {
   if (!found) return { ok: false, riyu: "登記の種類を選んでください。" };
   const { 葉: ha, 号: gou } = found;
 
+  if (!input.toki_bi) return { ok: false, riyu: "登記を受ける日を入力してください。" };
+
   // 収録範囲より前は計算しない。当時は別表第一 第24号の構成が違うため、
   // 黙って現行の表を当てると、もっともらしい誤った税額になる。
   if (input.toki_bi < setting["収録開始日"]) {
@@ -179,6 +206,9 @@ export function calc_toroku_menkyozei(input, tables) {
     const suryo = input.suryo;
     if (!(suryo > 0)) {
       return { ok: false, riyu: `${ha["課税標準"]}を入力してください。` };
+    }
+    if (!Number.isInteger(suryo)) {
+      return { ok: false, riyu: `${ha["課税標準"]}は整数で入力してください。` };
     }
 
     let tanka = ritsu_teigi["税額"];
@@ -244,15 +274,24 @@ export function calc_toroku_menkyozei(input, tables) {
   const erabu = kouho.find((k) => k["キー"] === input.keigen_key);
   if (erabu) {
     keigen_result = judge_keigen(erabu, hyo, input);
-    if (keigen_result.tekiyo) {
+    // 「取得後1年以内に登記を受けるものに限り」の要件（措法72条の2・73・75）。
+    // ★過ぎていたら本則で計算する。v28 までは「対象外です」と注意しながら軽減後の額を出していた
+    const ichinen_chouka =
+      keigen_result.tekiyo &&
+      erabu["期間の判定日"] === "新築・取得の日" &&
+      input.toki_bi > ichinen_go(input.shutoku_bi);
+    if (ichinen_chouka) {
+      ichinen_keikoku = {
+        文: erabu["1年以内の注意"],
+        // やむを得ない事情の延長があるもの（73条・75条）だけ、当てはまるときの額を添える
+        延長なら:
+          erabu["1年以内の要件"] === "延長あり"
+            ? calc_teiritsu(input.kingaku, keigen_result.teigi["税率"], ha["但書"])["税額"]
+            : null,
+      };
+    } else if (keigen_result.tekiyo) {
       ritsu = { ...keigen_result.teigi["税率"] };
       tekiyo = "軽減";
-      // 「取得後1年以内に登記を受けるものに限り」の要件（措法72条の2・73・75）
-      if (erabu["期間の判定日"] === "新築・取得の日" && input.shutoku_bi) {
-        if (input.toki_bi > ichinen_go(input.shutoku_bi)) {
-          ichinen_keikoku = erabu["1年以内の注意"];
-        }
-      }
     } else {
       // 日付の整形は画面側で行う（このファイルは表示の文字列を組み立てない）
       keigen_keikoku = {

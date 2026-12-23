@@ -57,9 +57,7 @@ export function judge_kubun(kinzoku_nensu, yakuin_kinzoku_nensu, tanki_setting) 
     if (yakuin_kinzoku_nensu < kinzoku_nensu) {
       return {
         kubun: null,
-        riyu:
-          "役員等としての期間とそれ以外の期間が混在しています。" +
-          "この場合の按分計算（所得税法施行令71条の2第13項）はこのツールでは扱いません。",
+        riyu: KONZAI_RIYU,
       };
     }
     return { kubun: "特定役員退職手当等", riyu: null };
@@ -154,6 +152,80 @@ export function calc_juminzei(kazei_gaku, juminzei_setting) {
   );
   return { shichoson, dofuken, gokei: shichoson + dofuken };
 }
+
+/**
+ * 画面の入力を確かめ、calc_taishokukin に渡す形に直す。
+ *
+ * ★答えが無いと税額が変わる項目は、既定値で埋めずに聞く。v28 までは役員等勤続年数の既定が0で、
+ *   入れ忘れると役員の退職金にも2分の1が掛かっていた。ほかの退職金の有無は、結果の一番下に
+ *   「扱わない」と書いてあるだけで、当てはまる人にも額が出ていた（判断ログ D-51）。
+ *
+ * raw: { shunyu, kinzoku_years, kinzoku_months, jijo, yakuin_umu, yakuin_years, yakuin_months,
+ *        is_shogai, is_teishutsu, nen }
+ *   jijo … JIJO のキー（"" は未回答）／ yakuin_umu … "nai" "aru"（"" は未回答）
+ */
+export function yomu_nyuryoku(raw) {
+  const seisu = (n) => Number.isInteger(n) && n >= 0;
+  if (!seisu(raw.kinzoku_years) || !seisu(raw.kinzoku_months) || raw.kinzoku_months > 11) {
+    return { ok: false, riyu: "勤続年数は、年を整数、1年未満の月数を0〜11で入力してください。" };
+  }
+  if (!raw.jijo) return { ok: false, riyu: "「次のどれかに当てはまりますか」に答えると、税額が出ます。" };
+  if (!Object.hasOwn(JIJO, raw.jijo)) return { ok: false, riyu: "入力を確認してください。" };
+  if (JIJO[raw.jijo] !== null) return { ok: false, riyu: JIJO[raw.jijo] };
+
+  if (raw.yakuin_umu !== "nai" && raw.yakuin_umu !== "aru") {
+    return { ok: false, riyu: "「役員・議員・公務員だった期間」に答えると、税額が出ます。" };
+  }
+  let yakuin_kinzoku_nensu = 0;
+  if (raw.yakuin_umu === "aru") {
+    if (!seisu(raw.yakuin_years) || !seisu(raw.yakuin_months) || raw.yakuin_months > 11) {
+      return { ok: false, riyu: "役員等の期間は、年を整数、1年未満の月数を0〜11で入力してください。" };
+    }
+    const yakuin = raw.yakuin_years * 12 + raw.yakuin_months;
+    const zentai = raw.kinzoku_years * 12 + raw.kinzoku_months;
+    if (yakuin === 0) return { ok: false, riyu: "役員・議員・公務員だった期間を入力してください。" };
+    if (yakuin > zentai) {
+      return { ok: false, riyu: "役員等の期間が勤続年数を超えています。入力を確認してください。" };
+    }
+    // 役員等の勤続年数も1年未満は切上げ（所令69条の2第4項が69条2項を準用）
+    yakuin_kinzoku_nensu = calc_kinzoku_nensu(raw.yakuin_years, raw.yakuin_months);
+    // ★切上げると同じ年数になる混在（役員4年2か月＋使用人8か月）を、年数の比較だけでは見つけられない
+    if (yakuin < zentai && yakuin_kinzoku_nensu <= 5) return { ok: false, riyu: KONZAI_RIYU };
+  }
+  return {
+    ok: true,
+    input: {
+      shunyu: raw.shunyu,
+      kinzoku_years: raw.kinzoku_years,
+      kinzoku_months: raw.kinzoku_months,
+      yakuin_kinzoku_nensu,
+      is_shogai: raw.is_shogai,
+      is_teishutsu: raw.is_teishutsu,
+      nen: raw.nen,
+    },
+  };
+}
+
+/** 当てはまると、この計算では正しい額が出ない事情。値は計算を止める理由（null は続行） */
+export const JIJO = {
+  nashi: null,
+  onaji_nen:
+    "同じ年にほかの退職金・一時金があるときは、合算して計算します（所得税法201条1項2号）。この画面では計算できません。",
+  zennen_izen:
+    "前に受けた退職金と勤続期間が重なるときは、重なる期間の分だけ退職所得控除額が減ります（所得税法30条6項1号・同法施行令70条）。この画面では計算できません。",
+  ichijikin:
+    "確定拠出年金の一時金は、前年以前19年内に受けた退職金まで見て、退職所得控除額を減らします（所得税法施行令70条1項2号ハ）。この画面では計算できません。",
+  tsusan:
+    "前に退職金を受けた期間を勤続年数に含めるときは、その期間の分だけ退職所得控除額が減ります（所得税法30条6項1号・同法施行令70条1項1号）。この画面では計算できません。",
+  hikyoju:
+    "日本に住んでいない人に支払う退職金は、国内の勤務に対応する額に20.42%の源泉徴収をします（所得税法161条・212条・213条）。この画面では計算できません。",
+  shibo: "死亡による退職金は、所得税ではなく相続税の対象になることがあります。この画面では計算できません。",
+};
+
+const KONZAI_RIYU =
+  "役員等としての期間とそれ以外の期間が混在しています。" +
+  "この場合の按分計算（所得税法施行令71条の2第13項）はこのツールでは扱いません。" +
+  "使用人の期間の退職金を先に受け取り済みなら、今回の退職金の計算のもとになった期間だけを入れてください。";
 
 /**
  * 退職金の手取りまでを一括で計算する。

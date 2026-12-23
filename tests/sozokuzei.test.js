@@ -563,3 +563,82 @@ describe("⑥ 養子の数の制限と、実際に財産を取得する人", () 
     assert.equal(r.pattern1.meisai[1].nofu, 28950000);
   });
 });
+
+// ------------------------------------------------------------ ⑥ v29 で直した入力の食い違いと2割加算
+
+describe("⑥ 相続人以外の保険金・祖父母・食い違う入力（v29）", () => {
+  const ko2 = { haigusha: false, jisshi: 2 };
+  const calc = (over) => calc_sozokuzei(input(over), tables);
+
+  test("★相続人以外が受け取った保険金は、非課税枠なしで課税し、2割加算する（3条1項・12条1項6号・18条）", () => {
+    // 財産1億円＋孫の保険金3,000万円＝1.3億円。−4,200万円＝8,800万円 → 4,400万円ずつ、680万円×2＝1,360万円
+    // 孫：1,360万円×3/13×1.2＝3,766,153円→3,766,100円。子：1,360万円×5/13＝5,230,769円→5,230,700円
+    const r = calc({ zaisan: 100000000, gai_kingaku: 30000000, gai_kasan: true, kosei: ko2 });
+    assert.equal(r.sogaku, 13600000);
+    assert.deepEqual(r.pattern1.meisai.map((m) => m.nofu), [5230700, 5230700, 3766100]);
+    // 放棄した子は一親等の血族なので加算しない：3,138,461円→3,138,400円
+    const h = calc({ zaisan: 100000000, gai_kingaku: 30000000, gai_kasan: false, kosei: ko2 });
+    assert.equal(h.pattern1.meisai[2].nofu, 3138400);
+    assert.equal(calc({ gai_kingaku: 1, gai_kasan: null, kosei: ko2 }).ok, false);
+    // 放棄した配偶者には税額軽減がある（相基通19の2-3）ので、計算せずに止める
+    assert.match(calc({ gai_kingaku: 1, gai_kasan: "haigusha" }).riyu, /配偶者/);
+    // 千円未満は切り捨てる
+    const s = calc({ zaisan: 100000000, gai_kingaku: 30000999, gai_kasan: true, kosei: ko2 });
+    assert.equal(s.pattern1.meisai[2].kazei_kakaku, 30000000);
+  });
+
+  test("配偶者がいるときも、軽減の計算に相続人以外の分が入る", () => {
+    // 財産2億円・孫の保険金5,000万円。課税価格2.5億円−4,800万円＝2億200万円、総額3,970万円
+    const r = calc({ zaisan: 200000000, gai_kingaku: 50000000, gai_kasan: true, kosei: { haigusha: true, jisshi: 2 } });
+    assert.equal(r.sogaku, 39700000);
+    assert.equal(r.pattern1.nofu_sogaku, 25408000);
+    // 配偶者が取得しない場合も、相続人以外の2割加算は同じ：3,970万円×5/25×1.2＝9,528,000円
+    assert.equal(r.pattern2.meisai.at(-1).nofu, 9528000);
+  });
+
+  test("★祖父母は2割加算の対象、父母は対象外（18条1項）", () => {
+    const f = (sonzoku_sofubo) =>
+      calc({ zaisan: 100000000, kosei: { haigusha: false, jisshi: 0, chokkei_sonzoku: 1, sonzoku_sofubo } });
+    assert.equal(f(false).pattern1.nofu_sogaku, 12200000);
+    assert.equal(f(true).pattern1.nofu_sogaku, 14640000);
+    assert.equal(f(true).pattern1.meisai[0].label, "祖父母");
+  });
+
+  test("★食い違う人数は、黙って捨てずに止める", () => {
+    assert.equal(calc({ kosei: { haigusha: false, jisshi: 1, yoshi: 0, mago_yoshi: 1 } }).ok, false);
+    assert.equal(calc({ kosei: { haigusha: false, jisshi: 1, shibo_ko: 0, daishu_mago: 2 } }).ok, false);
+    const r = calc({ kosei: { haigusha: false, jisshi: 1, shibo_ko: 1, daishu_mago: 0 } });
+    assert.equal(r.ok, true);
+    assert.equal(r.daishu_nashi, true);
+  });
+
+  test("★贈与が0円なら、贈与税額を引かない（19条1項）", () => {
+    const over = { zaisan: 100000000, zoyozei: 5000000, kosei: { haigusha: false, jisshi: 1 } };
+    const r = calc(over);
+    assert.equal(r.pattern1.nofu_sogaku, 12200000);
+    assert.equal(r.zoyozei_mushi, true);
+    // 3年より前の贈与が100万円以下で加算額が0でも、贈与税額は引く（判定は100万円を引く前）
+    const c = calc({ ...over, sozoku_kaishi_bi: "2029-06-01", zoyo_choka: 1000000, zoyozei: 100000 });
+    assert.equal(c.zoyo_kasan, 0);
+    assert.equal(c.pattern1.nofu_sogaku, 12100000);
+  });
+
+  test("配偶者1人・二重身分を画面へ知らせる", () => {
+    assert.equal(calc({ kosei: { haigusha: true, jisshi: 0 } }).haigusha_nomi, true);
+    assert.equal(calc({}).haigusha_nomi, false);
+    const kosei = { haigusha: false, jisshi: 1, yoshi: 1, mago_yoshi: 1, shibo_ko: 1, daishu_mago: 1 };
+    assert.equal(calc({ kosei }).niju_mibun, true);
+  });
+
+  test("★1/9の按分で千円落ちない", () => {
+    const r = calc({ zaisan: 180000000, kosei: { haigusha: true, jisshi: 9 } });
+    for (const m of r.pattern2.meisai.slice(1)) assert.equal(m.kazei_kakaku, 20000000);
+  });
+
+  test("相続開始日が2月29日でも、実在しない日付を作らない", () => {
+    const k = zoyo_kasan_kikan("2028-02-29", version["贈与加算"]);
+    assert.equal(k.san_nen_mae, "2025-02-28");
+    assert.equal(k.choka_owari, "2025-02-27");
+    assert.equal(zoyo_kasan_kikan("2031-03-01", version["贈与加算"]).san_nen_mae, "2028-03-01");
+  });
+});

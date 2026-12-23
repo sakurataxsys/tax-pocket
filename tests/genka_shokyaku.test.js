@@ -36,6 +36,7 @@ function input(over = {}) {
     shutoku_month: 4,
     kessan_month: 3,
     taiyo_nensu: 5,
+    shisan: "yukei",
     hoho: "定額法",
     is_chuko: false,
     keika_years: 0,
@@ -183,11 +184,61 @@ describe("② 境界値", () => {
       2026,
       4,
     );
-    assert.equal(judge_shogaku(100000, v).length, 2); // 一括償却・中小特例
-    assert.equal(judge_shogaku(99999, v).length, 3); // ＋全額損金
-    assert.equal(judge_shogaku(200000, v).length, 1); // 中小特例のみ
-    assert.equal(judge_shogaku(400000, v).length, 0);
-    assert.equal(judge_shogaku(399999, v).length, 1);
+    assert.equal(judge_shogaku(100000, v, 2026, 4).length, 2); // 一括償却・中小特例
+    assert.equal(judge_shogaku(99999, v, 2026, 4).length, 2); // 全額損金・一括償却（中小特例は10万円未満を除く）
+    assert.equal(judge_shogaku(200000, v, 2026, 4).length, 1); // 中小特例のみ
+    assert.equal(judge_shogaku(400000, v, 2026, 4).length, 0);
+    assert.equal(judge_shogaku(399999, v, 2026, 4).length, 1);
+  });
+
+  test("★割り切れる額が小数の誤差で1円落ちない（耐用年数7年）", () => {
+    const f = (hoho, shutoku_kagaku) =>
+      calc_genka_shokyaku(input({ hoho, shutoku_kagaku, taiyo_nensu: 7 }), tables).shonendo;
+    assert.equal(f("定額法", 100000), 14300);
+    assert.equal(f("定率法", 100000), 28600);
+    assert.equal(f("定額法", 3000000), 429000);
+    // 整数だけで計算した値と、千円刻みで全件一致する
+    for (let k = 100000; k <= 5000000; k += 1000) assert.equal(f("定額法", k), (k / 1000) * 143);
+  });
+
+  test("★資産の種類で、選べない償却方法・簡便法を止める", () => {
+    const f = (over) => calc_genka_shokyaku(input(over), tables);
+    for (const [shisan, y, m, ok] of [
+      ["yukei", 2026, 4, true],
+      ["tatemono", 2007, 4, false],
+      ["tatemono", 2026, 4, false],
+      ["fuzoku", 2016, 3, true],
+      ["fuzoku", 2016, 4, false],
+      ["mukei", 2026, 4, false],
+    ]) {
+      const r = f({ shisan, hoho: "定率法", shutoku_year: y, shutoku_month: m });
+      assert.equal(r.ok, ok, `${shisan} ${y}-${m}`);
+      assert.equal(f({ shisan, shutoku_year: y, shutoku_month: m }).ok, true);
+    }
+    assert.equal(f({ shisan: "mukei", is_chuko: true, keika_years: 2 }).ok, false);
+    assert.equal(f({ shisan: "tatemono", is_chuko: true, keika_years: 2 }).ok, true);
+    assert.match(f({ shisan: "" }).riyu, /選んで/);
+  });
+
+  test("★無形固定資産は1円を残さず、取得価額まで償却する（法令61条1項2号ロ）", () => {
+    const r = calc_genka_shokyaku(input({ shisan: "mukei" }), tables);
+    assert.equal(r.schedule.at(-1)["期末簿価"], 0);
+    assert.equal(r.schedule.at(-1)["償却限度額"], 200000);
+    assert.equal(r.schedule.length, 5);
+    for (const shisan of ["yukei", "tatemono", "fuzoku"]) {
+      const y = calc_genka_shokyaku(input({ shisan }), tables);
+      assert.equal(y.schedule.at(-1)["期末簿価"], 1, shisan);
+    }
+  });
+
+  test("中小企業者等の特例は、10万円未満と適用期限後の取得には出さない（措法67条の5第1項）", () => {
+    const ari = (shutoku_kagaku, shutoku_year, shutoku_month) =>
+      calc_genka_shokyaku(input({ shutoku_kagaku, shutoku_year, shutoku_month }), tables)
+        .shogaku.some((s) => s.名称.includes("中小企業者等"));
+    assert.equal(ari(99999, 2026, 4), false);
+    assert.equal(ari(100000, 2026, 4), true);
+    assert.equal(ari(399999, 2029, 3), true);
+    assert.equal(ari(399999, 2029, 4), false);
   });
 
   test("耐用年数が償却率表の範囲外なら計算せず理由を返す", () => {
@@ -245,8 +296,8 @@ describe("③ 改正前後の分岐", () => {
     assert.equal(shin["中小企業者等の特例"]["取得価額の上限"], 400000);
 
     // 350,000円は取得時期で結論が変わる
-    assert.equal(judge_shogaku(350000, kyu).length, 0);
-    assert.equal(judge_shogaku(350000, shin).length, 1);
+    assert.equal(judge_shogaku(350000, kyu, 2026, 3).length, 0);
+    assert.equal(judge_shogaku(350000, shin, 2026, 4).length, 1);
   });
 });
 

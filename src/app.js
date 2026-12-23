@@ -18,7 +18,7 @@ import {
   load_hoshu_gensen_tables,
 } from "./data.js";
 import { APP_VERSION, KOUSHIN_ICHIRAN } from "./version.js";
-import { calc_taishokukin } from "./calc/taishokukin.js";
+import { calc_taishokukin, yomu_nyuryoku } from "./calc/taishokukin.js";
 import { build_fuyo_shinzoku, calc_furusato, needs_16miman_kakunin } from "./calc/furusato.js";
 import { calc_sozokuzei, zoyo_kasan_kikan, SOZOKUNIN_MAX } from "./calc/sozokuzei.js";
 import { kitei_nen, pick_version } from "./calc/version_pick.js";
@@ -29,8 +29,9 @@ import {
   leaf_groups,
   pick_leaf,
   keigen_for_leaf,
+  erabeba_sagaru_keigen,
 } from "./calc/toroku_menkyozei.js";
-import { calc_entaizei, needs_kikan_tokurei_chui } from "./calc/entaizei.js";
+import { ENTAIZEI_KUBUN, calc_entaizei, count_days, is_donichi } from "./calc/entaizei.js";
 import {
   HANTEI,
   calc_hoshu_gensen,
@@ -268,10 +269,38 @@ async function render_taishokukin() {
   const in_shunyu = money_input({ placeholder: "0" });
   const in_years = number_input({ min: 0, max: 80, placeholder: "0" });
   const in_months = number_input({ min: 0, max: 11, placeholder: "0" });
-  const in_yakuin = number_input({ min: 0, max: 80, value: 0 });
+  // ★既定値を置かない。答えないまま額が出ると、当てはまる人に少ない税額を見せる
+  const in_jijo = select_input(
+    [
+      { value: "", label: "選んでください" },
+      { value: "nashi", label: "どれにも当てはまらない" },
+      { value: "onaji_nen", label: "同じ年に、ほかの退職金・一時金もある" },
+      { value: "zennen_izen", label: "前年以前4年内に、ほかの退職金を受けた" },
+      { value: "zennen_izen", label: "前年以前9年内に、確定拠出年金の一時金を令和8年以後に受けた" },
+      { value: "tsusan", label: "前に退職金を受けた期間も、今回の勤続年数に含めている" },
+      { value: "ichijikin", label: "確定拠出年金（iDeCo・企業型）から受ける一時金" },
+      { value: "hikyoju", label: "海外に住んでいる人への支払" },
+      { value: "shibo", label: "死亡による退職金" },
+    ],
+    "",
+  );
+  const in_yakuin_umu = select_input(
+    [
+      { value: "", label: "選んでください" },
+      { value: "nai", label: "ない" },
+      { value: "aru", label: "ある" },
+    ],
+    "",
+  );
+  const in_yakuin_years = number_input({ min: 0, max: 80, placeholder: "0" });
+  const in_yakuin_months = number_input({ min: 0, max: 11, placeholder: "0" });
+  const yakuin_kikan = h("div", { class: "field-row", hidden: true },
+    field("役員等の期間（年）", in_yakuin_years),
+    field("うち1年未満（か月）", in_yakuin_months, "1日でも端数があれば1か月と入れます"),
+  );
   const in_shogai = check_input(
-    "障害者になったことにより退職した",
-    "退職所得控除額に100万円が加算されます",
+    "在職中に障害者になり、そのためほとんど勤務せずに退職した",
+    "退職所得控除額に100万円が加算されます（所得税法施行令71条）",
   );
   const in_teishutsu = check_input(
     "「退職所得の受給に関する申告書」の提出を受けている",
@@ -286,30 +315,36 @@ async function render_taishokukin() {
     field("適用年分", in_nen),
     field("退職金の額（円）", in_shunyu),
     h("div", { class: "field-row" },
-      field("勤続年数（年）", in_years),
-      field("うち1年未満（か月）", in_months, "1年に切り上げます"),
+      field("勤続年数（年）", in_years, "小規模企業共済・中退共などの一時金は、加入（掛金納付）の期間を入れます"),
+      field("うち1年未満（か月）", in_months, "1日でも端数があれば1か月と入れます。1年に切り上げます"),
     ),
+    field("次のどれかに当てはまりますか", in_jijo, "当てはまると、この計算では正しい額が出ません"),
     field(
-      "役員等勤続年数（年）",
-      in_yakuin,
-      "役員・議員・公務員としての勤続年数。該当しなければ0年",
+      "役員・議員・公務員だった期間",
+      in_yakuin_umu,
+      "5年以下のときは2分の1が使えません（所得税法30条5項）。共済などの一時金は「ない」にします",
     ),
+    yakuin_kikan,
     in_shogai,
     in_teishutsu,
   );
 
   function recalc() {
-    const input = {
+    yakuin_kikan.hidden = in_yakuin_umu.value !== "aru";
+    const raw = {
       shunyu: Number(String(in_shunyu.value).replace(/[^0-9]/g, "") || 0),
       kinzoku_years: Number(in_years.value || 0),
       kinzoku_months: Number(in_months.value || 0),
-      yakuin_kinzoku_nensu: Number(in_yakuin.value || 0),
+      jijo: in_jijo.value,
+      yakuin_umu: in_yakuin_umu.value,
+      yakuin_years: Number(in_yakuin_years.value || 0),
+      yakuin_months: Number(in_yakuin_months.value || 0),
       is_shogai: in_shogai.input.checked,
       is_teishutsu: in_teishutsu.input.checked,
       nen: Number(in_nen.value),
     };
 
-    const minyuryoku = input.shunyu <= 0 || input.kinzoku_years + input.kinzoku_months <= 0;
+    const minyuryoku = raw.shunyu <= 0 || raw.kinzoku_years + raw.kinzoku_months === 0;
     guide.hidden = !minyuryoku;
     if (minyuryoku) {
       result_area.replaceChildren();
@@ -317,6 +352,9 @@ async function render_taishokukin() {
     }
 
     show_result(result_area, () => {
+      const n = yomu_nyuryoku(raw);
+      if (!n.ok) return message_box(n.riyu);
+      const input = n.input;
       const r = calc_taishokukin(input, tables);
       if (!r.ok) return message_box(r.riyu);
       const version = pick_version(tables.taishokukin["版"], input.nen);
@@ -324,7 +362,16 @@ async function render_taishokukin() {
     });
   }
 
-  for (const el of [in_nen, in_shunyu, in_years, in_months, in_yakuin]) {
+  for (const el of [
+    in_nen,
+    in_shunyu,
+    in_years,
+    in_months,
+    in_jijo,
+    in_yakuin_umu,
+    in_yakuin_years,
+    in_yakuin_months,
+  ]) {
     el.addEventListener("input", recalc);
     el.addEventListener("change", recalc);
   }
@@ -425,10 +472,10 @@ function render_result(r, input, version, saishu_kakunin_bi) {
 
   blocks.push(
     note_block("このツールでは扱わないもの（要相談）", [
-      "死亡による退職金（相続税の対象となるため、この計算には乗りません）",
+      "死亡による退職金、日本に住んでいない人への支払、確定拠出年金の一時金",
       "役員等としての期間とそれ以外の期間が混在する退職金の按分",
-      "その年の前年以前に他の退職金を受けている場合の退職所得控除額の調整",
-      "同じ年に2か所以上から退職金を受ける場合",
+      "ほかの退職金がある場合（同じ年に受けるもの、前年以前に受けて勤続期間が重なるもの・期間を通算するもの）",
+      "支払を受ける年の1月1日に日本に住所がない場合の住民税（かかりません）",
     ]),
     note_block("根拠", [
       `適用年分：${format_nenbun(input.nen)}（収録している版：${r.tekiyo_nenbun_hyoji}）`,
@@ -454,6 +501,8 @@ async function render_genka_shokyaku() {
   let tables;
   try {
     tables = await load_genka_shokyaku_tables();
+    // 端末に古い表だけが残っていると、資産の種類が無い。下の案内（開き直し）へ回す
+    if (!tables.genka_shokyaku["資産の種類"]) throw new Error("数値表が古い");
   } catch {
     root.replaceChildren(
       page_title("減価償却費"),
@@ -481,6 +530,13 @@ async function render_genka_shokyaku() {
   const in_shutoku_tsuki = select_input(tsuki_options, now.getMonth() + 1);
   const in_kessan = select_input(tsuki_options, 3);
   const in_nensu = number_input({ min: 2, max: 100, placeholder: "0" });
+  const in_shisan = select_input(
+    [
+      { value: "", label: "選んでください" },
+      ...tables.genka_shokyaku["資産の種類"].map((s) => ({ value: s["key"], label: s["表示"] })),
+    ],
+    "",
+  );
   const in_hoho = select_input(
     [
       { value: "定額法", label: "定額法" },
@@ -495,7 +551,6 @@ async function render_genka_shokyaku() {
   const in_keika_nen = number_input({ min: 0, max: 100, placeholder: "0" });
   const in_keika_tsuki = number_input({ min: 0, max: 11, placeholder: "0" });
 
-  const hoho_warn = h("div", {});
   const chuko_field = h("div", { hidden: true },
     h("div", { class: "field-row" },
       field("経過年数（年）", in_keika_nen),
@@ -503,31 +558,23 @@ async function render_genka_shokyaku() {
     ),
   );
   const result_area = h("div", { class: "result-area" });
-  const guide = guide_box("取得価額と耐用年数を入力すると、償却費が下に出ます。");
+  const guide = guide_box("資産の種類・取得価額・耐用年数を入力すると、償却費が下に出ます。");
 
   const form = h("section", { class: "form" },
+    field("資産の種類", in_shisan, "使える償却方法と、最後に残す額が変わります"),
     field("取得価額（円）", in_kagaku, "付随費用を含めた金額。消費税は経理方式に合わせる"),
     h("div", { class: "field-row" },
       field("取得した年", in_shutoku_nen),
       field("取得した月", in_shutoku_tsuki, "事業の用に供した月と同じとみなします"),
     ),
-    field("決算月", in_kessan, "事業年度は12か月として計算します。個人は12月"),
+    field("決算月", in_kessan, "事業年度は12か月として計算します。個人は12月に変えてください"),
     field("耐用年数（年）", in_nensu, "中古資産のときは法定耐用年数を入れる"),
     field("償却方法", in_hoho),
-    hoho_warn,
     in_chuko,
     chuko_field,
   );
 
   function recalc() {
-    // 定率法を選べない資産があることは、画面の下ではなく選択欄の直下で知らせる
-    hoho_warn.replaceChildren(
-      in_hoho.value === "定率法"
-        ? warn_line(
-            "建物、および平成28年4月1日以後に取得した建物附属設備・構築物は、定率法を選べません（法人税法施行令48条の2）。",
-          )
-        : "",
-    );
     chuko_field.hidden = !in_chuko.input.checked;
 
     const input = {
@@ -536,13 +583,14 @@ async function render_genka_shokyaku() {
       shutoku_month: Number(in_shutoku_tsuki.value),
       kessan_month: Number(in_kessan.value),
       taiyo_nensu: Number(in_nensu.value || 0),
+      shisan: in_shisan.value,
       hoho: in_hoho.value,
       is_chuko: in_chuko.input.checked,
       keika_years: Number(in_keika_nen.value || 0),
       keika_months: Number(in_keika_tsuki.value || 0),
     };
 
-    const minyuryoku = input.shutoku_kagaku <= 0 || input.taiyo_nensu <= 0;
+    const minyuryoku = input.shisan === "" || input.shutoku_kagaku <= 0 || input.taiyo_nensu <= 0;
     guide.hidden = !minyuryoku;
     if (minyuryoku) {
       result_area.replaceChildren();
@@ -556,6 +604,7 @@ async function render_genka_shokyaku() {
   }
 
   for (const el of [
+    in_shisan,
     in_kagaku,
     in_shutoku_nen,
     in_shutoku_tsuki,
@@ -667,7 +716,8 @@ function render_shokyaku_result(r, input, tables) {
   blocks.push(
     note_block("このツールでは扱わないもの（要相談）", [
       "平成19年3月31日以前に取得した資産（旧定額法・旧定率法）",
-      "生産高比例法・リース期間定額法・取替法",
+      "生産高比例法・リース期間定額法・取替法、牛馬・果樹などの生物、鉱業用の資産",
+      "平成24年4月1日をまたぐ事業年度に取得した資産などの、定率法250%→200%の経過措置（平成23年政令第379号附則3条）",
       "資本的支出・圧縮記帳・特別償却・割増償却・耐用年数の短縮",
       "事業年度が12か月でない場合（新設法人・決算期の変更）",
       "取得した月と事業の用に供した月が異なる場合",
@@ -676,7 +726,7 @@ function render_shokyaku_result(r, input, tables) {
     ]),
     note_block("根拠", [
       `償却率：${r.ritsu_hyodai.trim()}（${tables.shokyakuritsu["出典"]["法令名"]}）`,
-      "法人税法施行令48条の2（定額法・定率法）・59条（期中供用の月割）・61条（備忘価額1円）",
+      "法人税法施行令48条の2（定額法・定率法）・59条（期中供用の月割）・61条（有形資産は備忘価額1円、無形固定資産は0円）",
       "法人税法施行令133条・133条の2、租税特別措置法67条の5（少額の減価償却資産）",
       "耐用年数省令3条（中古資産の耐用年数）",
       `償却率表の取得日：${format_hizuke(tables.shokyakuritsu["取得日"])}（${tables.shokyakuritsu["出典"]["最終改正"]}）`,
@@ -824,6 +874,21 @@ function render_inshizei_result(r, input, tables) {
     );
   }
 
+  // ★既定は本則。軽減のチェックを忘れると黙って高い額が出るので、当てはまるときの額を添える
+  if (r.bunsho["軽減"] && !input.keigen_taisho && !r.hikazei) {
+    const k = calc_inshizei({ ...input, keigen_taisho: true }, tables);
+    if (k.ok && k.tekiyo === "軽減" && k.zeigaku < r.zeigaku) {
+      blocks.push(
+        warn_line(
+          `軽減を選んでいません。「${r.bunsho["軽減のチェック文言"]}」に当てはまるときは${format_en(k.zeigaku)}です。上のチェックを入れてください。`,
+        ),
+      );
+    }
+  }
+  if (input.kingaku_nashi && r.bunsho["記載なしの注意"]) {
+    blocks.push(warn_line(r.bunsho["記載なしの注意"]));
+  }
+
   blocks.push(
     result_card(
       r.hikazei ? "印紙税" : `印紙税額（${r.tani}につき）`,
@@ -943,56 +1008,84 @@ async function render_entaizei() {
     "延滞税",
   );
   const in_honzei = money_input({ placeholder: "0" });
-  const in_hotei = date_input(today_iso());
+  // ★日付の既定値を今日にしない。直し忘れると「0円」や過大な額が、もっともらしく出る
+  const in_hotei = date_input("");
   const in_kubun = select_input(
     [
-      { value: "期限内", label: "期限内申告（納期限＝法定納期限）" },
-      { value: "期限後", label: "期限後申告・修正申告（納期限＝提出日）" },
+      { value: "期限内", label: "期限内申告（納付だけ遅れた）" },
+      { value: "期限後", label: "期限後申告" },
+      { value: "修正", label: "修正申告" },
+      { value: "更正", label: "更正の通知を受けた" },
+      { value: "決定", label: "決定の通知を受けた" },
+      { value: "源泉", label: "源泉所得税を自主納付した" },
     ],
     "期限内",
   );
-  const in_nokigen = date_input(today_iso());
+  const in_teishutsu = date_input("");
+  const in_encho = date_input("");
   const in_kanno = date_input(today_iso());
 
   const hotei_field = field("法定納期限", in_hotei, "この日の翌日から日数を数えます");
   const hotei_label = hotei_field.querySelector(".field__label");
   const hotei_note = hotei_field.querySelector(".field__note");
   const kubun_field = field("申告の区分", in_kubun);
-  const nokigen_field = field(
-    "納期限（申告書を提出した日）",
-    in_nokigen,
-    "この日の翌日から2月を経過する日までは低い割合が適用されます",
+  const teishutsu_field = field("申告書を提出した日", in_teishutsu, "この日が納期限になります");
+  const teishutsu_label = teishutsu_field.querySelector(".field__label");
+  const teishutsu_note = teishutsu_field.querySelector(".field__note");
+  const encho_field = field(
+    "延長後の提出期限",
+    in_encho,
+    "この日までが利子税です。過ぎた分は延滞税になります",
   );
-  const nokigen_wrap = h("div", { hidden: true }, nokigen_field);
+  const kigen_warn = h("div", {});
   const result_area = h("div", { class: "result-area" });
 
   const form = h("section", { class: "form" },
     field("計算するもの", in_shurui),
     field("本税の額（円）", in_honzei, "1万円未満は切り捨てて計算します（国税通則法118条3項）"),
     hotei_field,
+    kigen_warn,
+    encho_field,
     kubun_field,
-    nokigen_wrap,
+    teishutsu_field,
     field("完納した日", in_kanno, "延滞税・利子税はこの日まで日割りで計算します"),
   );
 
   function recalc() {
     const is_rishi = in_shurui.value === "利子税";
-    hotei_label.textContent = is_rishi ? "申告書の提出期限" : "法定納期限";
+    const hizuke = is_rishi ? null : ENTAIZEI_KUBUN[in_kubun.value]["日付"];
+    hotei_label.textContent = is_rishi ? "延長前の提出期限" : "法定納期限";
     hotei_note.textContent = is_rishi
-      ? "延長後の期限ではなく、延長前の本来の提出期限を入れます"
+      ? "事業年度終了の日の翌日から2月を経過する日（3月決算なら5月31日）。休日でもずらしません"
       : "この日の翌日から日数を数えます";
     kubun_field.hidden = is_rishi;
-    const is_kigengo = !is_rishi && in_kubun.value === "期限後";
-    nokigen_wrap.hidden = !is_kigengo;
-    if (!is_kigengo) in_nokigen.value = in_hotei.value;
+    encho_field.hidden = !is_rishi;
+    teishutsu_field.hidden = hizuke === null;
+    teishutsu_label.textContent =
+      hizuke === "通知日" ? "通知書の日付（発せられた日）" : "申告書を提出した日";
+    teishutsu_note.textContent =
+      hizuke === "通知日"
+        ? "この日の翌日から1月を経過する日が納期限になります（国税通則法35条2項2号）"
+        : "この日が納期限になります（国税通則法35条2項1号）";
+
+    // 利子税の始まり（延長前の日）は「期限」ではなく日付で決まり、休日でも動かない（法人税法75条7項）
+    const kigen = is_rishi ? [in_encho.value] : [in_hotei.value];
+    kigen_warn.replaceChildren(
+      kigen.some((d) => d && is_donichi(d))
+        ? warn_line(
+            "入力した期限が土曜か日曜です。期限は次の開庁日に延びるので（国税通則法10条2項）、延びた後の日を入れてください。祝日・年末年始も同じです。",
+          )
+        : "",
+    );
 
     const input = {
       shurui: in_shurui.value,
       honzei: Number(String(in_honzei.value).replace(/[^0-9]/g, "") || 0),
       hotei_nokigen: in_hotei.value,
-      nokigen: is_kigengo ? in_nokigen.value : in_hotei.value,
+      kubun: in_kubun.value,
+      teishutsu_bi: in_teishutsu.value,
+      encho_kigen: in_encho.value,
       kanno_bi: in_kanno.value,
-      is_kigengo,
     };
 
     show_result(result_area, () => {
@@ -1001,7 +1094,7 @@ async function render_entaizei() {
     });
   }
 
-  for (const el of [in_shurui, in_honzei, in_hotei, in_kubun, in_nokigen, in_kanno]) {
+  for (const el of [in_shurui, in_honzei, in_hotei, in_encho, in_kubun, in_teishutsu, in_kanno]) {
     el.addEventListener("input", recalc);
     el.addEventListener("change", recalc);
   }
@@ -1018,10 +1111,26 @@ async function render_entaizei() {
 function render_entaizei_result(r, input, tables) {
   const blocks = [];
 
-  if (needs_kikan_tokurei_chui(input)) {
+  if (r.nozoku_kikan) {
     blocks.push(
       warn_line(
-        "法定納期限から1年を経過した後に申告書を提出しています。この場合は延滞税の計算期間から一定の期間を控除できることがありますが（国税通則法61条）、このツールは控除しません。実際より過大に出ています。",
+        input.kubun === "源泉"
+          ? "法定納期限から1年を過ぎた分は、計算の期間から除きました（国税通則法61条3項）。不正の行為があり、調査による納税の告知を予知して納付したときは除けません。"
+          : "法定納期限から1年を過ぎた分は、計算の期間から除きました（国税通則法61条1項）。当初の申告が期限内で、不正の行為がない場合の額です。当初の申告が期限後のとき、減額更正のあとの申告・更正のときは額が変わります（要相談）。",
+      ),
+    );
+  }
+  if ((input.kubun === "更正" || input.kubun === "決定") && r.nokigen && is_donichi(r.nokigen)) {
+    blocks.push(
+      warn_line(
+        `納期限（${format_hizuke(r.nokigen)}）が土曜か日曜です。実際の納期限は次の開庁日になるため（国税通則法10条2項）、延滞税がこの額より少し少なくなることがあります。`,
+      ),
+    );
+  }
+  if (r.encho_go_no_entai) {
+    blocks.push(
+      warn_line(
+        `延長後の期限を過ぎて納付しています。下の額は延長後の期限までの利子税だけです。過ぎた分は、「計算するもの」を延滞税にし、法定納期限に${format_hizuke(input.encho_kigen)}を入れて別に計算してください。`,
       ),
     );
   }
@@ -1052,8 +1161,16 @@ function render_entaizei_result(r, input, tables) {
       label: "納期限の翌日から2月を経過する日",
       value: format_hizuke(r.ni_tsuki_keika_bi),
       note:
-        `納期限 ${format_hizuke(input.nokigen)} の翌日を起算日として、` +
+        `納期限 ${format_hizuke(r.nokigen)} の翌日を起算日として、` +
         "応当する日の前日に満了します（国税通則法10条1項3号）",
+    });
+  }
+
+  if (r.nozoku_kikan) {
+    steps.push({
+      label: "期間から除く日数",
+      value: `${count_days(r.nozoku_kikan["開始"], r.nozoku_kikan["終了"])}日`,
+      note: `${format_hizuke(r.nozoku_kikan["開始"])} 〜 ${format_hizuke(r.nozoku_kikan["終了"])}（国税通則法61条）`,
     });
   }
 
@@ -1128,7 +1245,7 @@ async function render_toroku_menkyozei() {
   const in_kingaku = money_input({ placeholder: "0" });
   const in_suryo = number_input({ min: 1, value: 1 });
   const in_keigen = select_input([{ value: "", label: "なし（本則で計算）" }], "");
-  const in_shutoku = date_input(today_iso());
+  const in_shutoku = date_input("");
 
   const kingaku_field = field("課税標準（円）", in_kingaku, "―");
   const kingaku_label = kingaku_field.querySelector(".field__label");
@@ -1304,7 +1421,25 @@ function render_toroku_result(r, input, tables, ha) {
   const blocks = [];
 
   if (r["軽減の警告"]) blocks.push(warn_line(keigen_keikoku_bun(r["軽減の警告"])));
-  if (r["一年の警告"]) blocks.push(warn_line(r["一年の警告"]));
+  if (r["一年の警告"]) {
+    const w = r["一年の警告"];
+    blocks.push(
+      warn_line(
+        `取得から1年を過ぎているため、軽減を使わずに計算しました。${w["文"]}` +
+          (w["延長なら"] === null ? "" : `事情が認められる場合は${format_en(w["延長なら"])}です。`),
+      ),
+    );
+  }
+  const sagaru = erabeba_sagaru_keigen(input, tables);
+  if (sagaru.length > 0) {
+    blocks.push(
+      warn_line(
+        `軽減を選んでいません。次に当てはまるときは「軽減の適用」で選んでください：${sagaru
+          .map((k) => `${k["文言"]}→${format_en(k["税額"])}`)
+          .join("／")}`,
+      ),
+    );
+  }
 
   blocks.push(
     result_card("登録免許税額", format_en(r["税額"]), [
@@ -1499,6 +1634,12 @@ function render_hayami(data, kaishi_bi) {
     );
   }
 
+  blocks.push(
+    warn_line(
+      "次の法人には、この表を使えません（実際はもっと多くなります）。資本金5億円以上の法人の100%子法人／前3年の所得が年平均15億円を超える法人／3以上の都道府県に事務所がある資本金1,000万円以上の法人。",
+    ),
+  );
+
   // ---- 表1 所得規模別の納税額と負担率
   blocks.push(
     h("section", { class: "block" },
@@ -1579,7 +1720,7 @@ function render_hayami(data, kaishi_bi) {
         h("tbody", {},
           kubun.map((k) =>
             h("tr", {},
-              h("td", { class: "schedule__year" }, k["資本金等の額"]),
+              h("td", { class: "schedule__year" }, k["資本金等の額"] === "―" ? k["区分"] : k["資本金等の額"]),
               with_juugyoin && h("td", { class: "schedule__year" }, k["従業者数"]),
               h("td", { class: "schedule__num" }, format_en(k["税額"])),
             ),
@@ -2491,8 +2632,29 @@ async function render_sozokuzei() {
   const in_daishu_mago = number_input({ min: 0, max: SOZOKUNIN_MAX, value: 0 });
   const in_sonzoku = number_input({ min: 0, max: SOZOKUNIN_MAX, value: 0 });
   const in_kyodai = number_input({ min: 0, max: SOZOKUNIN_MAX, value: 0 });
+  const in_sofubo = select_input(
+    [
+      { value: "fubo", label: "父母（養父母を含む）" },
+      { value: "sofubo", label: "祖父母（父母がいない場合）" },
+    ],
+    "fubo",
+  );
+  const in_gai = money_input({ placeholder: "0" });
+  const in_gai_dare = select_input(
+    [
+      { value: "", label: "選んでください" },
+      { value: "kasan", label: "孫（養子を含む）・兄弟姉妹・親族以外など（2割加算あり）" },
+      { value: "nashi", label: "相続を放棄した子、相続人でない父母（2割加算なし）" },
+      { value: "haigusha", label: "相続を放棄した配偶者" },
+    ],
+    "",
+  );
+  const gai_dare_wrap = h("div", { hidden: true }, field("その人はだれですか", in_gai_dare));
 
-  const sonzoku_wrap = h("div", { hidden: true }, field("直系尊属（父母）の人数（人）", in_sonzoku));
+  const sonzoku_wrap = h("div", { hidden: true }, 
+    field("父母または祖父母の人数（人）", in_sonzoku, "父母が1人でもいれば、父母だけを数えます（民法889条）"),
+    field("それはだれですか", in_sofubo, "祖父母は2割加算の対象です（相続税法18条1項）"),
+  );
   const kyodai_wrap = h("div", { hidden: true }, field("兄弟姉妹の人数（人）", in_kyodai));
 
   // ---- 「詳しく入力」の各欄。贈与財産の欄はラベルに対象期間を出す（相続開始日から決まる）
@@ -2500,9 +2662,14 @@ async function render_sozokuzei() {
   const in_zoyo_choka = money_input({ placeholder: "0" });
   const in_zoyozei = money_input({ placeholder: "0" });
 
-  const zoyo_3nen_field = field("贈与財産の価額（円）", in_zoyo_3nen);
+  const zoyo_3nen_field = field(
+    "贈与財産の価額（円）",
+    in_zoyo_3nen,
+    "年110万円以下の贈与も入れます。相続時精算課税の贈与は入れられません（このツールでは計算できません）",
+  );
   const zoyo_3nen_label = zoyo_3nen_field.querySelector(".field__label");
-  const zoyo_choka_field = field("うち3年より前の贈与（円）", in_zoyo_choka, "―");
+  const zoyo_choka_field = field("それより前の贈与（円）", in_zoyo_choka, "―");
+  const zoyo_choka_label = zoyo_choka_field.querySelector(".field__label");
   const zoyo_choka_note = zoyo_choka_field.querySelector(".field__note");
   const zoyo_choka_wrap = h("div", { hidden: true }, zoyo_choka_field);
 
@@ -2527,11 +2694,21 @@ async function render_sozokuzei() {
       in_zaisan,
       "相続税評価額を入力してください。評価そのものはこのツールでは行いません",
     ),
-    field("生命保険金の合計額（円）", in_hokenkin, "相続人以外が受け取った分は含めません"),
-    field("死亡退職金の合計額（円）", in_taishokukin, "相続人以外が受け取った分は含めません"),
+    field("生命保険金の合計額（円）", in_hokenkin, "相続人が受け取った分だけ。それ以外の人の分は下の欄に入れます"),
+    field("死亡退職金の合計額（円）", in_taishokukin, "相続人が受け取った分だけ。それ以外の人の分は下の欄に入れます"),
+    field(
+      "相続人以外の人・相続を放棄した人が受け取った保険金・退職金（円）",
+      in_gai,
+      "非課税枠が使えず、全額が課税されます（相続税法3条1項・12条1項）。その人への生前贈与は計算に入りません",
+    ),
+    gai_dare_wrap,
     field("債務・葬式費用の合計額（円）", in_saimu),
     field("配偶者", in_haigusha),
-    field("子の人数（実子）（人）", in_jisshi),
+    field(
+      "子の人数（実子）（人）",
+      in_jisshi,
+      "相続を放棄した人も、ここから下の人数と「配偶者」に含めて入れてください（相続税法15条2項）",
+    ),
     // 15条3項1号の「実子とみなす」養子は、この欄ではなく実子の欄に入れてもらう。
     // 入力欄を増やすより案内のほうが軽く、結果は同じになる（2割加算の対象にもならない）。
     field(
@@ -2588,8 +2765,11 @@ async function render_sozokuzei() {
     zoyo_3nen_label.textContent =
       `贈与財産の価額（${format_hizuke(kikan.san_nen_mae)}〜${format_hizuke(bi)}）（円）`;
     zoyo_choka_wrap.hidden = !kikan.choka_kikan_ari;
-    zoyo_choka_note.textContent = "合計額から100万円を控除して加算します";
-    zoyo_choka_note.hidden = !kikan.choka_kojo_ari;
+    zoyo_choka_label.textContent =
+      `それより前の贈与（${format_hizuke(kikan.kikan_kaishi)}〜${format_hizuke(kikan.choka_owari)}）（円）`;
+    zoyo_choka_note.textContent =
+      "上の欄とは別に入れます（上の欄に含めません）。" +
+      (kikan.choka_kojo_ari ? "合計額から100万円を控除して加算します" : "");
   }
 
   function recalc() {
@@ -2609,6 +2789,9 @@ async function render_sozokuzei() {
       zoyo_3nen: num(in_zoyo_3nen),
       zoyo_choka: num(in_zoyo_choka),
       zoyozei: num(in_zoyozei),
+      gai_kingaku: num(in_gai),
+      gai_kasan:
+        { kasan: true, nashi: false, haigusha: "haigusha" }[in_gai_dare.value] ?? null,
       kosei: {
         haigusha: in_haigusha.value === "ari",
         jisshi: read_sozokunin(in_jisshi),
@@ -2617,11 +2800,15 @@ async function render_sozokuzei() {
         shibo_ko: read_sozokunin(in_shibo_ko),
         daishu_mago: read_sozokunin(in_daishu_mago),
         chokkei_sonzoku: read_sozokunin(in_sonzoku),
+        sonzoku_sofubo: in_sofubo.value === "sofubo",
         kyodai: read_sozokunin(in_kyodai),
       },
     };
 
-    const minyuryoku = zaisan <= 0 && hokenkin <= 0 && taishokukin_gaku <= 0;
+    gai_dare_wrap.hidden = input.gai_kingaku <= 0;
+
+    const minyuryoku =
+      zaisan <= 0 && hokenkin <= 0 && taishokukin_gaku <= 0 && input.gai_kingaku <= 0;
     guide.hidden = !minyuryoku;
     if (minyuryoku) {
       apply_zoyo_labels();
@@ -2649,7 +2836,10 @@ async function render_sozokuzei() {
     in_shibo_ko,
     in_daishu_mago,
     in_sonzoku,
+    in_sofubo,
     in_kyodai,
+    in_gai,
+    in_gai_dare,
     in_zoyo_3nen,
     in_zoyo_choka,
     in_zoyozei,
@@ -2682,6 +2872,26 @@ function render_sozokuzei_result(r, tables) {
   );
 
   blocks.push(warn_line("入力した評価額に基づく概算です。このツールは財産を評価しません。"));
+
+  if (r.haigusha_nomi) {
+    blocks.push(warn_line("相続人は配偶者1人として計算しています。子や父母、兄弟姉妹がいるときは人数を入れてください。"));
+  }
+  if (r.daishu_nashi) {
+    blocks.push(warn_line("先に亡くなった子に、代襲する孫はいないものとして計算しています。孫がいるときは人数を入れてください。"));
+  }
+  if (r.niju_mibun) {
+    blocks.push(
+      warn_line(
+        "孫・ひ孫の養子と、代襲する孫の両方が入っています。同じ人が両方に当たるときは、このツールでは計算できません（人数を二重に数え、税額が少なく出ます）。",
+      ),
+    );
+  }
+  if (r.zoyozei_mushi) {
+    blocks.push(warn_line("贈与財産の価額が0円のため、贈与税額は差し引いていません。"));
+  }
+  if (r.haigusha_ari) {
+    blocks.push(warn_line("配偶者の税額軽減は、申告期限までに遺産の分割が済んでいることが前提です（相続税法19条の2第2項）。"));
+  }
 
   if (r.yoshi_seigen_tekiyo) {
     // ★人数が2つ出る。基礎控除・総額は制限後（15条2項）、納付額は実際に取得する人（17条・18条）。
@@ -2876,7 +3086,7 @@ async function render_hoshu_gensen() {
   //   既定を持たないラジオにして、答えるまで結論を出さない
   const in_bar = radio_input(
     [
-      { value: "yes", label: "はい（バー等の経営者が支払う）" },
+      { value: "yes", label: "はい（経営者、または派遣する事業者が支払う）" },
       { value: "no", label: "いいえ（それ以外の者が支払う）" },
     ],
     null,

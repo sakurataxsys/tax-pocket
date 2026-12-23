@@ -20,6 +20,7 @@ import {
   pick_leaf,
   keigen_for_leaf,
   ichinen_go,
+  erabeba_sagaru_keigen,
 } from "../src/calc/toroku_menkyozei.js";
 
 const tables = {
@@ -178,14 +179,51 @@ describe("② 境界値", () => {
     assert.equal(zei({ path: "第24号（一）ニ", kingaku: 5000000 }), 35000);
   });
 
-  test("取得後1年以内の要件：1年ちょうどは警告なし、超えると警告", () => {
+  test("★取得後1年以内の要件：1年ちょうどは軽減、超えたら本則で計算する（措法72条の2）", () => {
     const base = { path: "第1号（一）", keigen_key: "Article_72_2", kingaku: 10000000 };
     const ok = calc({ ...base, shutoku_bi: "2025-08-05", toki_bi: "2026-08-05" });
     assert.equal(ok["適用"], "軽減");
     assert.equal(ok["一年の警告"], null);
     const over = calc({ ...base, shutoku_bi: "2025-08-05", toki_bi: "2026-08-06" });
-    assert.equal(over["適用"], "軽減"); // 税額は出す。止めない
-    assert.match(over["一年の警告"], /1年/);
+    assert.equal(over["適用"], "本則");
+    assert.equal(over["税額"], 40000); // 千分の四。軽減なら15,000円
+    assert.match(over["一年の警告"]["文"], /1年/);
+    assert.equal(over["一年の警告"]["延長なら"], null); // 72条の2に延長は無い
+    // 73条は延長がありうるので、当てはまるときの額を添える（千分の三）
+    const ido = calc({ path: "第1号（二）ハ", keigen_key: "Article_73", kingaku: 10000000, shutoku_bi: "2025-08-05", toki_bi: "2026-08-06" });
+    assert.equal(ido["税額"], 200000);
+    assert.equal(ido["一年の警告"]["延長なら"], 30000);
+  });
+
+  test("取得日が登記日より後・日付が空・小数の数量は、額を出さないか本則にする", () => {
+    const r = calc({ keigen_key: "Article_72_2", shutoku_bi: "2026-08-06", toki_bi: "2026-08-05" });
+    assert.equal(r["適用"], "本則");
+    assert.match(r["軽減の警告"]["理由"], /後になっています/);
+    assert.match(calc({ toki_bi: "" }).riyu, /入力/);
+    assert.equal(calc({ path: "第1号（十五）", suryo: 1.5 }).ok, false);
+  });
+
+  test("★軽減を選んでいないとき、選べば下がる軽減と額を返す", () => {
+    const f = (over) => erabeba_sagaru_keigen(input(over), tables).map((k) => k["税額"]);
+    assert.deepEqual(f({ path: "第1号（二）ハ", kingaku: 10000000 }), [150000, 30000]);
+    assert.deepEqual(f({ path: "第1号（一）", kingaku: 10000000 }), [15000]);
+    assert.deepEqual(f({ path: "第1号（一）", keigen_key: "Article_72_2", shutoku_bi: "2026-08-01" }), []);
+    assert.deepEqual(f({ path: "第1号（二）イ", kingaku: 10000000 }), []);
+    // 期限（令和9年3月31日）の後の登記でも、取得が期限内で1年以内なら対象
+    assert.deepEqual(f({ path: "第1号（二）ハ", kingaku: 10000000, toki_bi: "2027-04-10" }), [150000, 30000]);
+    assert.deepEqual(f({ path: "第1号（一）", kingaku: 10000000, toki_bi: "2028-04-01" }), []);
+    // 最低税額（千円）で同じ額になるときは出さない
+    assert.deepEqual(f({ path: "第1号（一）", kingaku: 100000 }), []);
+  });
+
+  test("数次相続・仮登記・創業支援などの注意が、選ぶ葉に付いている", () => {
+    const chui = (p) => (tables.toroku_menkyozei["葉ごとの注意"][p] ?? []).join("");
+    assert.match(chui("第1号（二）イ"), /亡くなり.*上限なし/);
+    assert.match(chui("第1号（一）"), /表題部所有者/);
+    assert.match(chui("第1号（二）ハ"), /仮登記に基づいて本登記/);
+    assert.match(chui("第1号（五）"), /78条/);
+    assert.match(chui("第24号（一）イ"), /80条3項/);
+    assert.match(chui("第24号（一）ハ"), /80条3項/);
   });
 
   test("ichinen_go は日付を1年進める", () => {

@@ -14,6 +14,7 @@ import {
   calc_taishoku_shotoku_kojo,
   judge_kubun,
   calc_taishokukin,
+  yomu_nyuryoku,
 } from "../src/calc/taishokukin.js";
 import { pick_version } from "../src/calc/version_pick.js";
 
@@ -317,5 +318,47 @@ describe("⑤ 防衛特別所得税（防衛財源確保法5条の9・5条の26�
       joritsu_percent: 102.1,
       mi_teishutsu_percent: 20.42,
     });
+  });
+});
+
+// ------------------------------------------------------------ ⑤ 入力の確かめ（v29）
+
+describe("⑤ 答えないと税額が変わる入力は、既定値で埋めずに聞く", () => {
+  const raw = (over = {}) => ({
+    shunyu: 10000000, kinzoku_years: 3, kinzoku_months: 0, jijo: "nashi",
+    yakuin_umu: "nai", yakuin_years: 0, yakuin_months: 0,
+    is_shogai: false, is_teishutsu: true, nen: 2026, ...over,
+  });
+
+  test("★ほかの退職金などの質問に答えるまで、また当てはまるときは、額を出さない", () => {
+    for (const jijo of ["", "onaji_nen", "zennen_izen", "tsusan", "ichijikin", "hikyoju", "shibo", "toString"]) {
+      const r = yomu_nyuryoku(raw({ jijo }));
+      assert.equal(r.ok, false, jijo);
+      assert.equal(typeof r.riyu, "string");
+    }
+    assert.equal(yomu_nyuryoku(raw()).ok, true);
+  });
+
+  test("★役員だったかに答えるまで額を出さない。「ある」なら期間が要る", () => {
+    assert.equal(yomu_nyuryoku(raw({ yakuin_umu: "" })).ok, false);
+    assert.equal(yomu_nyuryoku(raw({ yakuin_umu: "aru" })).ok, false);
+    assert.equal(yomu_nyuryoku(raw({ yakuin_umu: "aru", yakuin_years: 3 })).input.yakuin_kinzoku_nensu, 3);
+  });
+
+  test("★役員の期間も1年未満は切上げ。全期間が役員なら混在にしない", () => {
+    const f = (ky, km, yy, ym) =>
+      yomu_nyuryoku(raw({ kinzoku_years: ky, kinzoku_months: km, yakuin_umu: "aru", yakuin_years: yy, yakuin_months: ym }));
+    assert.equal(f(2, 6, 2, 6).input.yakuin_kinzoku_nensu, 3);
+    assert.equal(f(10, 0, 5, 6).input.yakuin_kinzoku_nensu, 6); // 5年超なので特定役員にならない
+    assert.match(f(10, 0, 5, 0).riyu, /混在/);
+    assert.match(f(4, 10, 4, 2).riyu, /混在/); // どちらも切り上げると5年
+    assert.match(f(3, 0, 3, 1).riyu, /超えて/);
+  });
+
+  test("年数・月数の範囲外は止める", () => {
+    assert.equal(yomu_nyuryoku(raw({ yakuin_umu: "aru", yakuin_years: 1, yakuin_months: 12 })).ok, false);
+    for (const over of [{ kinzoku_months: 12 }, { kinzoku_years: 5.5 }, { kinzoku_years: -1 }]) {
+      assert.equal(yomu_nyuryoku(raw(over)).ok, false);
+    }
   });
 });

@@ -16,6 +16,7 @@
 // ★このツールは財産を評価しない。課税価格の基になる評価額は入力値である（判断ログ D-04）。
 
 import { pick_version } from "./version_pick.js";
+import { add_days } from "./entaizei.js";
 
 /** 人数欄の上限。画面の max と同じ値にする */
 export const SOZOKUNIN_MAX = 20;
@@ -24,7 +25,8 @@ export const SOZOKUNIN_MAX = 20;
 
 /** 課税価格の千円未満切捨て（国税通則法118条1項） */
 function floor_sen(gaku) {
-  return Math.floor(gaku / 1000) * 1000;
+  // floor_hyaku と同じ誤差の吸収（1/9 などの按分で、ちょうど割り切れる額が千円落ちるのを防ぐ）
+  return Math.floor((gaku + 1e-6) / 1000) * 1000;
 }
 
 /**
@@ -93,6 +95,7 @@ export function count_sozokunin(kosei, setting) {
       ko_kabu,
       chokkei_sonzoku: junni === "sonzoku" ? sonzoku : 0,
       kyodai: junni === "kyodai" ? kyodai : 0,
+      sofubo: junni === "sonzoku" && kosei.sonzoku_sofubo === true,
     };
   };
 
@@ -126,7 +129,7 @@ export function count_sozokunin(kosei, setting) {
  * ★代襲相続人（孫）は、その親（先に亡くなった子）1人分を頭数で等分する（901条1項ただし書）。
  *
  * nibai_kasan は相続税法18条の2割加算の対象か。
- *   配偶者・一親等の血族（子・養子・父母）＝対象外
+ *   配偶者・一親等の血族（子・養子・父母）＝対象外／祖父母＝対象（二親等。父母がいないとき相続人になる）
  *   孫養子＝対象（18条2項）／代襲相続人の孫＝対象外（18条1項括弧書き）／兄弟姉妹＝対象
  *
  * 戻り値は { yoto, list }。用途の印を持たせ、受け取る側でも確かめる。
@@ -171,7 +174,7 @@ export function hotei_sozokubun(kosei, yoto) {
   } else if (junni === "sonzoku") {
     const b = ketsuzoku_bun / kosei.chokkei_sonzoku;
     for (let i = 0; i < kosei.chokkei_sonzoku; i++) {
-      list.push({ key: `sonzoku${i}`, label: "父母", bun: b, nibai_kasan: false });
+      list.push({ key: `sonzoku${i}`, label: kosei.sofubo ? "祖父母" : "父母", bun: b, nibai_kasan: kosei.sofubo });
     }
   } else if (junni === "kyodai") {
     const b = ketsuzoku_bun / kosei.kyodai;
@@ -192,8 +195,7 @@ export function hotei_sozokubun(kosei, yoto) {
  *   その翌日から「固定日起算の終期」まで        … 経過措置の起点日から相続開始日まで
  *   それ以後                                    … 相続開始前7年以内
  *
- * ★この日付の切り分けは国税庁タックスアンサー No.4161（二次情報）で押さえている。
- *   改正法附則の原文は未確認（data/sozokuzei.json の「根拠の確認状況」・TASKS.md 参照）。
+ * ★この日付の切り分けは、改正法（令和5年法律第3号）附則19条の原文で確認済み（判断ログ D-48）。
  *
  * 戻り値の choka_kojo_ari は「3年より前の部分があり、100万円控除が働くか」。
  */
@@ -213,6 +215,8 @@ export function zoyo_kasan_kikan(sozoku_kaishi_bi, setting) {
   return {
     kikan_kaishi,
     san_nen_mae,
+    // 「3年より前」の部分の最後の日
+    choka_owari: add_days(san_nen_mae, -1),
     // 3年より前の期間が実際に存在するか
     choka_kikan_ari: kikan_kaishi < san_nen_mae,
     // 100万円控除が働くのは、適用開始日以後に開始した相続に限る
@@ -223,7 +227,11 @@ export function zoyo_kasan_kikan(sozoku_kaishi_bi, setting) {
 /** "YYYY-MM-DD" から n 年前の日。文字列のまま扱う（日付の比較は文字列で行う） */
 function minus_years(iso, n) {
   const [y, m, d] = iso.split("-");
-  return `${String(Number(y) - n).padStart(4, "0")}-${m}-${d}`;
+  const nen = Number(y) - n;
+  // 2月29日の n 年前に応当日が無いときは月末（2月28日）にする
+  const uru = (nen % 4 === 0 && nen % 100 !== 0) || nen % 400 === 0;
+  const hi = m === "02" && d === "29" && !uru ? "28" : d;
+  return `${String(nen).padStart(4, "0")}-${m}-${hi}`;
 }
 
 function max_date(a, b) {
@@ -258,7 +266,9 @@ export function apply_zeiritsu(kingaku, hyo) {
  *   zoyo_3nen:   加算対象期間のうち3年以内の贈与（円）
  *   zoyo_choka:  同じく3年より前の贈与（円）
  *   zoyozei:     上記の贈与に課された贈与税額（円）
- *   kosei: { haigusha, jisshi, yoshi, mago_yoshi, shibo_ko, daishu_mago, chokkei_sonzoku, kyodai }
+ *   gai_kingaku: 相続人以外の人・相続を放棄した人が受け取った保険金・退職金（円。非課税枠なし）
+ *   gai_kasan:   その人が2割加算の対象か（true / false。金額があるときは必須。"haigusha"＝放棄した配偶者は止める）
+ *   kosei: { haigusha, jisshi, yoshi, mago_yoshi, shibo_ko, daishu_mago, chokkei_sonzoku, sonzoku_sofubo, kyodai }
  * }
  * tables: { sozokuzei: <sozokuzei.json>, sozokuzei_hyo: <sozokuzei_hyo.json> }
  */
@@ -287,6 +297,33 @@ export function calc_sozokuzei(input, tables) {
     };
   }
 
+  // ★食い違う入力を黙って捨てない。捨てると、人数が違う答えがもっともらしく出る
+  const kazu = (v) => Number(v) || 0;
+  if (kazu(input.kosei?.mago_yoshi) > kazu(input.kosei?.yoshi)) {
+    return {
+      ok: false,
+      riyu: "孫・ひ孫の養子の人数が、養子の人数を超えています。孫・ひ孫の養子も「養子の人数」に含めて入れてください。",
+    };
+  }
+  if (kazu(input.kosei?.daishu_mago) > 0 && kazu(input.kosei?.shibo_ko) === 0) {
+    return {
+      ok: false,
+      riyu: "先に亡くなった子の人数が0人です。その子（孫）がいるときは、「先に亡くなった子の人数」に1を入れてください。",
+    };
+  }
+  const gai_kingaku = Math.max(0, input.gai_kingaku ?? 0);
+  // 放棄した配偶者にも税額軽減は適用がある（相基通19の2-3）。この計算は軽減を「相続分を取得する配偶者」にしか
+  // 当てないので、受け付けると納付額が過大に出る
+  if (gai_kingaku > 0 && input.gai_kasan === "haigusha") {
+    return {
+      ok: false,
+      riyu: "相続を放棄した配偶者が保険金・退職金を受け取った場合は、配偶者の税額軽減の計算が変わるため、このツールでは計算できません。",
+    };
+  }
+  if (gai_kingaku > 0 && input.gai_kasan !== true && input.gai_kasan !== false) {
+    return { ok: false, riyu: "保険金・退職金を受け取った、相続人以外の人がだれかを選んでください。" };
+  }
+
   const { ninzu, seigen_go, minpo_kosei, yoshi_seigen_tekiyo } = count_sozokunin(
     input.kosei ?? {},
     version["養子の数の制限"],
@@ -312,12 +349,18 @@ export function calc_sozokuzei(input, tables) {
     ? Math.max(0, zoyo_choka_nyuryoku - version["贈与加算"]["延長分の控除額"])
     : zoyo_choka_nyuryoku;
   const zoyo_kasan = zoyo_3nen + zoyo_choka;
+  // 加算する贈与が無ければ贈与税額控除も無い（相続税法19条1項「加算対象贈与財産の取得につき
+  // 課せられた贈与税があるときは」）。判定は100万円を引く前の価額で行う（同法施行令4条1項）
+  const zoyo_nashi = zoyo_3nen + zoyo_choka_nyuryoku <= 0;
+  const zoyozei = zoyo_nashi ? 0 : (input.zoyozei ?? 0);
 
   const junshisan = Math.max(
     0,
     (input.zaisan ?? 0) + hoken_kazei + taishoku_kazei - (input.saimu ?? 0),
   );
-  const kazei_kakaku_gokei = floor_sen(junshisan + zoyo_kasan);
+  // 相続人以外・放棄した人の保険金等は、遺贈による取得とみなす（3条1項）。非課税枠は使えず（12条1項6号・7号）、
+  // 債務も負っていないものとして全額を足す
+  const kazei_kakaku_gokei = floor_sen(junshisan + zoyo_kasan + gai_kingaku);
 
   // ---- 基礎控除・課税遺産総額（相続税法15条1項）
   const kiso_kojo =
@@ -360,7 +403,9 @@ export function calc_sozokuzei(input, tables) {
     sogaku,
     kazei_kakaku_gokei,
     zoyo_kasan,
-    zoyozei: input.zoyozei ?? 0,
+    zoyozei,
+    gai_kingaku,
+    gai_kasan: input.gai_kasan,
     version,
   });
   // 配偶者以外に相続人がいなければ「配偶者が取得しない場合」は成り立たない
@@ -370,7 +415,9 @@ export function calc_sozokuzei(input, tables) {
         sogaku,
         kazei_kakaku_gokei,
         zoyo_kasan,
-        zoyozei: input.zoyozei ?? 0,
+        zoyozei,
+    gai_kingaku,
+    gai_kasan: input.gai_kasan,
         version,
       })
     : null;
@@ -400,6 +447,12 @@ export function calc_sozokuzei(input, tables) {
     pattern1,
     pattern2,
     haigusha_ari: seigen_go.haigusha,
+    // 画面の注意に使う
+    haigusha_nomi: seigen_go.haigusha && shutoku_bun.list.length === 1,
+    daishu_nashi: kazu(input.kosei?.shibo_ko) > 0 && kazu(input.kosei?.daishu_mago) === 0,
+    niju_mibun: seigen_go.daishu > 0 && minpo_kosei.mago_yoshi > 0,
+    zoyozei_mushi: zoyo_nashi && (input.zoyozei ?? 0) > 0,
+    gai_kingaku,
   };
 }
 
@@ -421,7 +474,7 @@ function calc_pattern(shutoku_bun, o) {
     throw new Error("calc_pattern には民法どおりの構成（shutoku）を渡すこと");
   }
   const bunlist = shutoku_bun.list;
-  const { sogaku, kazei_kakaku_gokei, zoyo_kasan, zoyozei, version } = o;
+  const { sogaku, kazei_kakaku_gokei, zoyo_kasan, zoyozei, gai_kingaku, version } = o;
 
   // 取得割合を決める
   const wariai = new Map();
@@ -437,7 +490,7 @@ function calc_pattern(shutoku_bun, o) {
   // ★相続人が配偶者だけなら配偶者が引き受ける。誰にも割り当てないと、課税価格の合計には
   //   贈与が入っているのに各人の課税価格には入らず、17条の分母と分子が合わなくなる。
   const kasan_uke = (bunlist.find((p) => p.key !== "haigusha") ?? bunlist[0])?.key ?? null;
-  const isan_bubun = Math.max(0, kazei_kakaku_gokei - zoyo_kasan);
+  const isan_bubun = Math.max(0, kazei_kakaku_gokei - zoyo_kasan - gai_kingaku);
   let zoyozei_hikirenai = 0;
 
   // 各人の課税価格（国税通則法118条1項の千円未満切捨て）。
@@ -449,6 +502,13 @@ function calc_pattern(shutoku_bun, o) {
       isan_bubun * (wariai.get(p.key) ?? 0) + (p.key === kasan_uke ? zoyo_kasan : 0),
     ),
   }));
+  // 相続人以外・放棄した人も財産を取得した者なので、17条の按分に入り、18条の加算も受ける
+  if (gai_kingaku > 0) {
+    kakaku.push({
+      p: { key: "gai", label: "相続人以外・放棄した人", nibai_kasan: o.gai_kasan },
+      kazei_kakaku: floor_sen(gai_kingaku),
+    });
+  }
   // ★17条の分母は「財産を取得したすべての者に係る課税価格の合計額」。
   //   分子（各人の課税価格）を千円未満で切り捨てているので、分母も切り捨てた後の合計にする。
   //   揃えないと按分割合の合計が1を割り、2割加算も配偶者の軽減も贈与も無いのに
@@ -476,7 +536,7 @@ function calc_pattern(shutoku_bun, o) {
   const h = meisai.find((m) => m.key === "haigusha");
   if (h) {
     const haigusha_bun = bunlist.find((p) => p.key === "haigusha").bun;
-    const only_haigusha = bunlist.length === 1;
+    const only_haigusha = bunlist.length === 1; // 民法の法定相続分が全部＝課税価格の合計額の全部
     // 19条の2第1項2号イの「課税価格の合計額」も、17条の分母と同じ数（各人の課税価格の合計）で揃える
     const i_gaku = only_haigusha
       ? gokei

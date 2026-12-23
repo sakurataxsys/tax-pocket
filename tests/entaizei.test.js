@@ -16,7 +16,8 @@ import {
   add_days,
   split_by_year,
   pick_wariai,
-  needs_kikan_tokurei_chui,
+  tsuki_keika_bi,
+  is_donichi,
 } from "../src/calc/entaizei.js";
 
 const tables = {
@@ -30,9 +31,8 @@ function input(over = {}) {
     shurui: "延滞税",
     honzei: 1000000,
     hotei_nokigen: "2026-03-31",
-    nokigen: "2026-03-31",
+    kubun: "期限内",
     kanno_bi: "2026-05-31",
-    is_kigengo: false,
     ...over,
   };
 }
@@ -141,8 +141,8 @@ describe("② 境界値", () => {
     const kigennai = calc({ hotei_nokigen: "2026-03-31", kanno_bi: "2026-08-31" });
     const kigengo = calc({
       hotei_nokigen: "2026-03-31",
-      nokigen: "2026-06-30",
-      is_kigengo: true,
+      kubun: "期限後",
+      teishutsu_bi: "2026-06-30",
       kanno_bi: "2026-08-31",
     });
     // 提出日が遅いほど低い割合の期間が長くなるので、延滞税は小さくなる
@@ -152,27 +152,110 @@ describe("② 境界値", () => {
     assert.equal(kigengo.kikan.length, 1);
   });
 
-  test("納期限が法定納期限より前の入力は受け付けない", () => {
+  test("提出日が法定納期限以前の入力は受け付けない", () => {
     const r = calc_entaizei(
-      input({ is_kigengo: true, nokigen: "2026-03-01" }),
+      input({ kubun: "期限後", teishutsu_bi: "2026-03-31" }),
       tables,
     );
     assert.equal(r.ok, false);
-    assert.match(r.riyu, /納期限/);
+    assert.match(r.riyu, /提出日/);
   });
 
-  test("通則法61条の期間の特例が働きうる入力を検知する", () => {
+  test("★修正申告は、1年を経過する日の翌日から提出日までを除く（通則法61条1項1号）", () => {
+    // 300万円・法定 2024-05-31。1年を経過する日＝2025-05-31。2026-05-29 に提出して同日完納。
+    // 残るのは 2024-06-01〜2025-05-31 の365日（令和6年214日＋令和7年151日）、いずれも2.4％
+    //   3,000,000×2.4％×214/365＝42,213円（切捨て）、×151/365＝29,786円 → 71,999 → 71,900円
+    const r = calc({
+      honzei: 3000000, hotei_nokigen: "2024-05-31", kubun: "修正",
+      teishutsu_bi: "2026-05-29", kanno_bi: "2026-05-29",
+    });
+    assert.deepEqual(r.nozoku_kikan, { 開始: "2025-06-01", 終了: "2026-05-29" });
+    assert.equal(r.zeigaku, 71900);
+  });
+
+  test("★期限後申告は1年を超えても除かない（61条1項は修正申告と更正だけ）", () => {
+    const r = calc({
+      honzei: 3000000, hotei_nokigen: "2024-05-31", kubun: "期限後",
+      teishutsu_bi: "2026-05-29", kanno_bi: "2026-05-29",
+    });
+    assert.equal(r.nozoku_kikan, null);
+    assert.equal(r.zeigaku, 148500);
+  });
+
+  test("期間の特例の境目：提出日が1年を経過する日ちょうどなら除かない。うるう年をまたいでも同じ", () => {
+    const f = (teishutsu_bi) =>
+      calc({ hotei_nokigen: "2023-05-31", kubun: "修正", teishutsu_bi, kanno_bi: "2024-07-31" }).nozoku_kikan;
+    assert.equal(tsuki_keika_bi("2023-05-31", 12), "2024-05-31");
+    assert.equal(f("2024-05-31"), null);
+    assert.deepEqual(f("2024-06-01"), { 開始: "2024-06-01", 終了: "2024-06-01" });
+  });
+
+  test("★源泉所得税の自主納付は、1年を経過する日の翌日から納付の日までを除く（61条3項2号）", () => {
+    // 100万円・法定 2023-07-10・完納 2026-12-23。残るのは 2023-07-11〜2024-07-10
+    //   2.4％：2023-07-11〜09-10 の62日 ＝ 4,076円
+    //   8.7％：2023-09-11〜12-31 の112日＝26,695円、2024-01-01〜07-10 の192日＝45,764円
+    const r = calc({ hotei_nokigen: "2023-07-10", kubun: "源泉", kanno_bi: "2026-12-23" });
+    assert.equal(r.kiritsute_mae, 4076 + 26695 + 45764);
+    assert.equal(r.zeigaku, 76500);
+  });
+
+  test("★更正・決定の納期限は、通知書の日付の翌日から1月を経過する日（35条2項2号）", () => {
+    const f = (kubun) =>
+      calc({
+        honzei: 10000000, hotei_nokigen: "2025-06-02", kubun,
+        teishutsu_bi: "2026-04-10", kanno_bi: "2026-12-23",
+      });
+    const r = f("更正");
+    assert.equal(r.nokigen, "2026-05-10");
+    assert.equal(r.ni_tsuki_keika_bi, "2026-07-10");
+    assert.equal(r.zeigaku, 699700);
+    assert.equal(f("決定").zeigaku, 699700); // 1年以内なので特例の有無で差が出ない
+    const cho = (kubun) =>
+      calc({ hotei_nokigen: "2024-05-31", kubun, teishutsu_bi: "2026-04-10", kanno_bi: "2026-05-10" });
+    // 除くのは、1年を経過する日の翌日から通知書の日付まで（納期限までではない）
+    assert.deepEqual(cho("更正").nozoku_kikan, { 開始: "2025-06-01", 終了: "2026-04-10" });
+    // 通知より前に完納していれば、除く期間は完納日まで
+    const mae = calc({ hotei_nokigen: "2024-05-31", kubun: "更正", teishutsu_bi: "2026-04-10", kanno_bi: "2026-01-31" });
+    assert.deepEqual(mae.nozoku_kikan, { 開始: "2025-06-01", 終了: "2026-01-31" });
+    assert.equal(cho("決定").nozoku_kikan, null);
+  });
+
+  test("★利子税は延長後の期限まで。過ぎた分は含めず、延滞税になることを返す", () => {
+    // 1,000万円・延長前 2026-05-31・延長後 2026-06-30：30日×1.3％＝10,684円 → 10,600円
+    const r = calc({
+      shurui: "利子税", honzei: 10000000, hotei_nokigen: "2026-05-31",
+      encho_kigen: "2026-06-30", kanno_bi: "2026-12-23",
+    });
+    assert.equal(r.zeigaku, 10600);
+    assert.equal(r.encho_go_no_entai, true);
+    const toujitsu = calc({
+      shurui: "利子税", honzei: 10000000, hotei_nokigen: "2026-05-31",
+      encho_kigen: "2026-06-30", kanno_bi: "2026-06-30",
+    });
+    assert.equal(toujitsu.encho_go_no_entai, false);
+  });
+
+  test("★未入力の日付があるときは0円と答えず、入力を求める", () => {
+    for (const over of [
+      { hotei_nokigen: "" }, { kanno_bi: "" }, { kubun: "" },
+      { kubun: "修正", teishutsu_bi: "" }, { kubun: "更正", teishutsu_bi: "" },
+      { shurui: "利子税", encho_kigen: "" },
+    ]) {
+      const r = calc_entaizei(input(over), tables);
+      assert.equal(r.ok, false, JSON.stringify(over));
+      assert.match(r.riyu, /入力|選んで/);
+    }
+  });
+
+  test("★割り切れる額が小数の誤差で落ちない", () => {
+    // 30,000円・法定 2024-10-31・完納 2026-04-13。v28 までは 3,400円と出ていた
     assert.equal(
-      needs_kikan_tokurei_chui(
-        input({ is_kigengo: true, nokigen: "2027-04-30", kanno_bi: "2027-04-30" }),
-      ),
-      true,
-    );
-    assert.equal(
-      needs_kikan_tokurei_chui(input({ is_kigengo: true, nokigen: "2026-06-30" })),
-      false,
-    );
-    assert.equal(needs_kikan_tokurei_chui(input()), false);
+      calc({ honzei: 30000, hotei_nokigen: "2024-10-31", kanno_bi: "2026-04-13" }).zeigaku, 3500);
+  });
+
+  test("土日の期限を検知する", () => {
+    assert.equal(is_donichi("2026-05-31"), true); // 日曜
+    assert.equal(is_donichi("2026-06-01"), false);
   });
 });
 
@@ -194,7 +277,7 @@ describe("③ 改正前後の分岐", () => {
   test("暦年をまたぐと年ごとの割合が切り替わる（令和8年2.8% → 令和9年3.2%）", () => {
     // 100万円×2.8%×31日÷365＝2,378円（1円未満切捨て）、100万円×3.2%×31日÷365＝2,717円（同）
     // 合計5,095円 → 確定額は100円未満切捨てで5,000円
-    const r = calc({ hotei_nokigen: "2026-11-30", nokigen: "2026-11-30", kanno_bi: "2027-01-31" });
+    const r = calc({ hotei_nokigen: "2026-11-30", kanno_bi: "2027-01-31" });
     const rows = r.kikan[0].rows;
     assert.deepEqual(rows.map((x) => [x.年, x.割合, x.日数]), [[2026, 2.8, 31], [2027, 3.2, 31]]);
     assert.equal(r.zeigaku, 5000);
@@ -227,7 +310,7 @@ describe("③ 改正前後の分岐", () => {
   });
 
   test("利子税は提出期限の翌日から納付の日までを1本で計算する", () => {
-    const r = calc({ shurui: "利子税", hotei_nokigen: "2026-05-31", kanno_bi: "2026-07-31" });
+    const r = calc({ shurui: "利子税", hotei_nokigen: "2026-05-31", encho_kigen: "2026-07-31", kanno_bi: "2026-07-31" });
     assert.equal(r.kikan.length, 1);
     assert.equal(r.kikan[0].rows[0].割合, 1.3); // 令和8年
     assert.equal(r.kikan[0].rows[0].日数, count_days("2026-06-01", "2026-07-31"));

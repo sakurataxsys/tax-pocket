@@ -393,3 +393,25 @@ describe("④ 税額表の取り込みミス検知", () => {
     assert.equal(tables.inshizei["文書"].length, 21, "第17号を1・2に分けて21件");
   });
 });
+
+describe("v29 で足した案内と未入力", () => {
+  test("作成日が空のときは入力を求める", () => {
+    const r = calc_inshizei(input({ sakusei_bi: "" }), tables);
+    assert.equal(r.ok, false);
+    assert.match(r.riyu, /入力/);
+  });
+
+  test("★第1号・第2号の「記載なし」に、第7号（4,000円）になりうる注意がある（通則3イただし書）", () => {
+    for (const key of ["1", "2"]) {
+      assert.match(pick_bunsho(tables.inshizei, key)["記載なしの注意"], /第7号.*4,000円/);
+      assert.equal(zei({ key, kingaku_nashi: true }), 200);
+    }
+    assert.equal(zei({ key: "7" }), 4000);
+  });
+
+  test("★受取書の注意に、医療法人・医師・税理士などの業務上の受取書を挙げている", () => {
+    for (const key of ["17-1", "17-2"]) {
+      assert.match(pick_bunsho(tables.inshizei, key)["注意"], /医療法人.*医師.*税理士/);
+    }
+  });
+});
