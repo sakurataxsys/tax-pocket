@@ -191,6 +191,21 @@ describe("③ 改正前後の分岐", () => {
     assert.equal(rows[1].日数, 31, "1月1日から1月31日まで");
   });
 
+  test("暦年をまたぐと年ごとの割合が切り替わる（令和8年2.8% → 令和9年3.2%）", () => {
+    // 100万円×2.8%×31日÷365＝2,378円（1円未満切捨て）、100万円×3.2%×31日÷365＝2,717円（同）
+    // 合計5,095円 → 確定額は100円未満切捨てで5,000円
+    const r = calc({ hotei_nokigen: "2026-11-30", nokigen: "2026-11-30", kanno_bi: "2027-01-31" });
+    const rows = r.kikan[0].rows;
+    assert.deepEqual(rows.map((x) => [x.年, x.割合, x.日数]), [[2026, 2.8, 31], [2027, 3.2, 31]]);
+    assert.equal(r.zeigaku, 5000);
+  });
+
+  test("令和9年の利子税は1.7%（平均貸付割合1.2%＋0.5%。措置法93条2項）", () => {
+    // 延滞税2月以内 3.2% ＝ 平均貸付割合1.2% ＋ 1% ＋ 1%（同94条1項）
+    const w = pick_wariai(tables.entaizei["割合"], 2027);
+    assert.equal(w["利子税"], 1.7);
+  });
+
   test("収録開始日より前を法定納期限とする計算は止める", () => {
     const r = calc_entaizei(input({ hotei_nokigen: "2013-12-31" }), tables);
     assert.equal(r.ok, false);
@@ -225,11 +240,11 @@ describe("③ 改正前後の分岐", () => {
 describe("④ 割合表の検算", () => {
   const list = tables.entaizei["割合"];
 
-  test("平成26年から令和8年まで、抜けなく収録している", () => {
+  test("平成26年から令和9年まで、抜けなく収録している", () => {
     const years = list.map((w) => w["適用年"]).sort((a, b) => a - b);
     assert.equal(years[0], 2014);
-    assert.equal(years[years.length - 1], 2026);
-    for (let y = 2014; y <= 2026; y++) {
+    assert.equal(years[years.length - 1], 2027);
+    for (let y = 2014; y <= 2027; y++) {
       assert.ok(years.includes(y), `${y}年が抜けている`);
     }
     assert.equal(new Set(years).size, years.length, "同じ年が重複している");
@@ -252,7 +267,7 @@ describe("④ 割合表の検算", () => {
       2014: [2.9, 9.2], 2015: [2.8, 9.1], 2016: [2.8, 9.1], 2017: [2.7, 9.0],
       2018: [2.6, 8.9], 2019: [2.6, 8.9], 2020: [2.6, 8.9], 2021: [2.5, 8.8],
       2022: [2.4, 8.7], 2023: [2.4, 8.7], 2024: [2.4, 8.7], 2025: [2.4, 8.7],
-      2026: [2.8, 9.1],
+      2026: [2.8, 9.1], 2027: [3.2, 9.5],
     };
     for (const [y, [ika, koe]] of Object.entries(kohyo)) {
       const w = pick_wariai(list, Number(y));

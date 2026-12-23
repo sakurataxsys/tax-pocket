@@ -1,6 +1,6 @@
 {
   "名称": "税額表・社会保険料率等のリンク集",
-  "最終更新日": "2026-09-07",
+  "最終更新日": "2026-12-23",
   "注記": [
     "危ないのはリンク切れではなく、古いページが正常に開くことです。源泉徴収税額表や保険料額表は年度ごとに別のページとして新設されるため、去年のURLを貼ったままでもリンクは生きていて、正しく表示され、中身だけが古くなります。各リンクに出している適用年度を必ず確認してください。",
     "画面下の最終更新日から半年以上たっているときは、原典で最新年度が出ていないか確かめてください。",
@@ -12,6 +12,13 @@
       "リンク": [
         {
           "名称": "源泉徴収税額表",
+          "適用年度": "令和9年分",
+          "提供元": "国税庁",
+          "url": "https://www.nta.go.jp/publication/pamph/gensen/zeigakuhyo2027/01.htm",
+          "補足": "令和9年1月1日以後に支払う給与等に使います。月額表・日額表・賞与に対する源泉徴収税額の算出率の表・退職所得の速算表"
+        },
+        {
+          "名称": "源泉徴収税額表",
           "適用年度": "令和8年分",
           "提供元": "国税庁",
           "url": "https://www.nta.go.jp/publication/pamph/gensen/zeigakuhyo2026/01.htm",
@@ -19,38 +26,38 @@
         },
         {
           "名称": "源泉徴収のしかた",
-          "適用年度": "令和8年版",
+          "適用年度": "令和9年版",
           "提供元": "国税庁",
-          "url": "https://www.nta.go.jp/publication/pamph/gensen/shikata_r08/01.htm",
+          "url": "https://www.nta.go.jp/publication/pamph/gensen/shikata_r09/01.htm",
           "補足": "源泉徴収事務の全般。改正点もここにまとまっています"
         },
         {
           "名称": "源泉徴収が必要な報酬・料金等とは",
-          "適用年度": "令和7年4月1日現在法令等",
+          "適用年度": "令和8年4月1日現在法令等",
           "提供元": "国税庁（タックスアンサー No.2792）",
           "url": "https://www.nta.go.jp/taxes/shiraberu/taxanswer/gensen/2792.htm",
           "補足": "所得税法204条1項の1号から8号までの一覧。「報酬の源泉徴収」メニューの原典です"
         },
         {
           "名称": "弁護士や税理士等に支払う報酬・料金",
-          "適用年度": "令和7年4月1日現在法令等",
+          "適用年度": "令和8年4月1日現在法令等",
           "提供元": "国税庁（タックスアンサー No.2798）",
           "url": "https://www.nta.go.jp/taxes/shiraberu/taxanswer/gensen/2798.htm",
           "補足": "税率・消費税の扱い・登録免許税等の除外。法人への支払の扱いは同ページのQ&Aにあります"
         },
         {
           "名称": "年末調整のしかた",
-          "適用年度": "令和7年分",
+          "適用年度": "令和8年分",
           "提供元": "国税庁",
-          "url": "https://www.nta.go.jp/publication/pamph/gensen/nencho2025/01.htm",
-          "補足": "令和8年分が公開されたら差し替えます"
+          "url": "https://www.nta.go.jp/publication/pamph/gensen/nencho2026/01.htm",
+          "補足": "令和9年分が公開されたら差し替えます"
         },
         {
           "名称": "法定調書の作成と提出の手引",
-          "適用年度": "令和7年分",
+          "適用年度": "令和8年分",
           "提供元": "国税庁",
-          "url": "https://www.nta.go.jp/publication/pamph/hotei/tebiki2025/index.htm",
-          "補足": "令和8年分が公開されたら差し替えます"
+          "url": "https://www.nta.go.jp/publication/pamph/hotei/tebiki2026/index.htm",
+          "補足": "令和9年分が公開されたら差し替えます"
         }
       ]
     },
@@ -72,11 +79,18 @@
           "補足": "年度ごとの表が並んでいます。開いたページで年度を確かめてください"
         },
         {
-          "名称": "労働保険料率（雇用保険料率・労災保険率）",
+          "名称": "雇用保険料率",
           "適用年度": "各年度",
           "提供元": "厚生労働省",
-          "url": "https://www.mhlw.go.jp/stf/seisakunitsuite/bunya/koyou_roudou/roudoukijun/hoken/hokenryou/index.html",
-          "補足": "雇用保険料率は4月1日から翌年3月31日までで区切られます"
+          "url": "https://www.mhlw.go.jp/stf/seisakunitsuite/bunya/0000108634.html",
+          "補足": "年度ごとの資料が並んでいます。料率は4月1日から翌年3月31日までで区切られます"
+        },
+        {
+          "名称": "労災保険率",
+          "適用年度": "令和8年度",
+          "提供元": "厚生労働省",
+          "url": "https://www.mhlw.go.jp/stf/seisakunitsuite/bunya/koyou_roudou/roudoukijun/rousai/rousaihoken06/rousai_hokenritsu_kaitei.html",
+          "補足": "事業の種類ごとの率と、特別加入の保険料率。令和8年度は令和7年度から変更ありません"
         }
       ]
     },
