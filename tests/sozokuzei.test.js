@@ -232,6 +232,25 @@ describe("③ 改正前後の分岐", () => {
     assert.equal(k.choka_kojo_ari, true);
   });
 
+  test("加算対象期間は、改正法附則19条2項・3項の境界日で切り替わる", () => {
+    // 令和5年法律第3号附則19条2項「令和八年十二月三十一日まで」＝三年、
+    // 3項「令和九年一月一日から令和十二年十二月三十一日まで」＝「令和六年一月一日から当該相続の開始の日まで」、
+    // その後は本則の七年。100万円控除は3年以内以外の贈与がある相続（令和9年1月2日以後）から働く
+    const kitai = [
+      ["2026-12-31", "2023-12-31", false],
+      ["2027-01-01", "2024-01-01", false],
+      ["2027-01-02", "2024-01-01", true],
+      ["2030-12-31", "2024-01-01", true],
+      ["2031-01-01", "2024-01-01", true],
+      ["2031-01-02", "2024-01-02", true],
+    ];
+    for (const [kaishi, kikan_kaishi, kojo] of kitai) {
+      const k = zoyo_kasan_kikan(kaishi, version["贈与加算"]);
+      assert.equal(k.kikan_kaishi, kikan_kaishi, `${kaishi}開始の相続の加算の起点`);
+      assert.equal(k.choka_kojo_ari, kojo, `${kaishi}開始の相続の100万円控除`);
+    }
+  });
+
   test("3年より前の贈与は合計額から100万円を控除して加算する（19条1項括弧書き）", () => {
     const r = calc_sozokuzei(
       input({ sozoku_kaishi_bi: "2027-06-01", zoyo_3nen: 3000000, zoyo_choka: 3000000 }),
